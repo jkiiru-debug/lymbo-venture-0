@@ -5,11 +5,10 @@ import {
   loadDatabase,
   saveDatabase,
   addAuditLog,
-  UserAccount,
-  UserRole,
   generateBase32Secret,
   generateBackupCodes
 } from '../db/persistentStore.ts';
+import type { UserAccount, UserRole } from '../db/persistentStore.ts';
 
 // Base32 Decoding for TOTP Secrets (RFC 4648)
 const BASE32_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -386,8 +385,7 @@ export function findUserByIdentifier(identifier: string): UserAccount | null {
   return db.users.find(u =>
     u.email.toLowerCase() === clean ||
     u.username.toLowerCase() === clean ||
-    (clean === 'admin' && u.email.toLowerCase() === adminEmail) ||
-    clean === 'jkiiru8251@gmail.com'
+    ((clean === 'admin' || clean === 'admin@lymboventures.co.ke' || clean === 'jkiiru8251@gmail.com') && (u.email.toLowerCase() === adminEmail || u.role === 'admin'))
   ) || null;
 }
 

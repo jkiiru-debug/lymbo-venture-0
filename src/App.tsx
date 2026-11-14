@@ -1,133 +1,125 @@
-import React, { useState, useEffect } from 'react';
-import { createPortal } from 'react-dom';
-import DailyOrdersLineChart from './components/DailyOrdersLineChart';
-import { RoleGuardProvider, RoleGuard, withRoleGuard, useRoleGuard } from './components/RoleGuard';
+import React, { useEffect, useState, useCallback } from 'react';
+import { RoleGuardProvider, useRoleGuard } from './components/RoleGuard';
+import { StorefrontView } from './components/lymbo/StorefrontView';
+import { StaffAuthModal } from './components/lymbo/StaffAuthModal';
+import { AdminPortal } from './components/lymbo/AdminPortal';
 
-// Higher-order component wrapping the Sales Reports sub-tab chart
-const ProtectedDailyOrdersLineChart = withRoleGuard(DailyOrdersLineChart, 'reports', {
-  requiredPermission: 'canViewReports',
-});
+function AppShell() {
+  const { isAuthenticated, user, isLoading } = useRoleGuard();
 
-// Complete registry of all admin dashboard sub-tabs and their DOM pane IDs
-const SUB_TAB_PANE_MAP: Record<string, string> = {
-  inventory: 'adminTabInventoryPane',
-  orders: 'adminTabOrdersPane',
-  dispatch: 'adminTabDispatchPane',
-  accounts: 'adminTabAccountsPane',
-  support: 'adminTabSupportPane',
-  staff: 'adminTabStaffPane',
-  reports: 'adminTabReportsPane',
-  photos: 'adminTabPhotosPane',
-  restock: 'adminTabRestockPane',
-  settings: 'adminTabSettingsPane',
-  logs: 'adminTabLogsPane',
-};
+  const detectRouteView = () => {
+    const p = window.location.pathname.toLowerCase();
+    const h = window.location.hash.toLowerCase();
+    if (p.startsWith('/admin') || p.startsWith('/staff') || h === '#admin' || h === '#staff') {
+      return 'portal' as const;
+    }
+    return 'store' as const;
+  };
 
-/**
- * AdminSubTabGuards:
- * Verifies the current user's role and approved status against the server-side
- * authorized tab list for every active sub-tab before rendering content.
- */
-function AdminSubTabGuards() {
-  const { isLoading, isTabAuthorized } = useRoleGuard();
-  const [activeTab, setActiveTab] = useState<string>('orders');
-  const [targetPane, setTargetPane] = useState<HTMLElement | null>(null);
+  const [view, setView] = useState<'store' | 'portal'>(detectRouteView);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('login');
 
-  useEffect(() => {
-    const handleTabChange = (e: any) => {
-      const tab = e?.detail?.tab;
-      if (tab) {
-        setActiveTab(tab);
-      }
-    };
-
-    window.addEventListener('lymbo:tab-changed', handleTabChange);
-
-    // Initial detection of active tab from DOM panes
-    const detectActiveTab = () => {
-      for (const [tabKey, paneId] of Object.entries(SUB_TAB_PANE_MAP)) {
-        const pane = document.getElementById(paneId);
-        if (pane && pane.style.display !== 'none') {
-          setActiveTab(tabKey);
-          setTargetPane(pane);
-          return;
-        }
-      }
-    };
-
-    detectActiveTab();
-    const interval = setInterval(detectActiveTab, 1000);
-
-    return () => {
-      window.removeEventListener('lymbo:tab-changed', handleTabChange);
-      clearInterval(interval);
-    };
+  const openAuth = useCallback((mode: 'login' | 'register') => {
+    setAuthModalMode(mode);
+    setAuthModalOpen(true);
   }, []);
 
+  // Expose global hook for RoleGuard's "Open Staff Login" button
   useEffect(() => {
-    const paneId = SUB_TAB_PANE_MAP[activeTab];
-    if (paneId) {
-      setTargetPane(document.getElementById(paneId));
+    (window as any).openAdminPortal = () => {
+      openAuth('login');
+    };
+    return () => {
+      delete (window as any).openAdminPortal;
+    };
+  }, [openAuth]);
+
+  // Handle direct /login, /join-staff, /admin, /staff paths cleanly
+  useEffect(() => {
+    const syncFromUrl = () => {
+      const p = window.location.pathname.toLowerCase();
+      const h = window.location.hash.toLowerCase();
+      if (p === '/login' || h === '#login') {
+        setView('store');
+        openAuth('login');
+      } else if (p === '/join-staff' || p === '/register' || h === '#join-staff') {
+        setView('store');
+        openAuth('register');
+      } else if (p.startsWith('/admin') || p.startsWith('/staff') || h === '#admin' || h === '#staff') {
+        setView('portal');
+      } else {
+        setView('store');
+      }
+    };
+
+    syncFromUrl();
+    window.addEventListener('popstate', syncFromUrl);
+    window.addEventListener('hashchange', syncFromUrl);
+    return () => {
+      window.removeEventListener('popstate', syncFromUrl);
+      window.removeEventListener('hashchange', syncFromUrl);
+    };
+  }, [openAuth]);
+
+  // If navigating directly to /admin or /staff while unauthenticated, show login modal immediately
+  useEffect(() => {
+    if (!isLoading && view === 'portal' && !isAuthenticated) {
+      setAuthModalMode('login');
+      setAuthModalOpen(true);
     }
-  }, [activeTab]);
+  }, [isLoading, view, isAuthenticated]);
 
-  const isAuthorized = isTabAuthorized(activeTab);
+  const navigateToPortal = () => {
+    setView('portal');
+    try {
+      window.history.pushState({}, '', '/admin');
+    } catch {
+      // ignore
+    }
+  };
 
-  if (!targetPane) return null;
+  const navigateToStore = () => {
+    setView('store');
+    try {
+      window.history.pushState({}, '', '/');
+    } catch {
+      // ignore
+    }
+  };
 
   return (
     <>
-      {!isAuthorized && !isLoading ? (
-        createPortal(
-          <div
-            id="adminTabRoleGuardShield"
-            style={{
-              position: 'relative',
-              zIndex: 50,
-              width: '100%',
-              margin: '1rem 0',
-            }}
-          >
-            <RoleGuard tab={activeTab}>
-              <div />
-            </RoleGuard>
-          </div>,
-          targetPane
-        )
-      ) : null}
+      {view === 'portal' ? (
+        <AdminPortal onBackToStore={navigateToStore} onOpenAuth={openAuth} />
+      ) : (
+        <StorefrontView
+          onOpenAuth={openAuth}
+          onOpenPortal={navigateToPortal}
+          isStaffSignedIn={Boolean(isAuthenticated && user?.isApproved)}
+          staffName={user?.name}
+        />
+      )}
+
+      <StaffAuthModal
+        isOpen={authModalOpen}
+        initialMode={authModalMode}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthenticated={() => {
+          setAuthModalOpen(false);
+          navigateToPortal();
+        }}
+      />
     </>
   );
 }
 
-export default function App() {
-  const [chartContainer, setChartContainer] = useState<HTMLElement | null>(null);
-
-  useEffect(() => {
-    const findContainer = () => {
-      const el = document.getElementById('adminSalesChartRoot');
-      if (el) {
-        setChartContainer(el);
-        return true;
-      }
-      return false;
-    };
-
-    if (!findContainer()) {
-      const interval = setInterval(() => {
-        if (findContainer()) {
-          clearInterval(interval);
-        }
-      }, 100);
-      return () => clearInterval(interval);
-    }
-  }, []);
-
+export function App() {
   return (
     <RoleGuardProvider>
-      <AdminSubTabGuards />
-      {chartContainer
-        ? createPortal(<ProtectedDailyOrdersLineChart />, chartContainer)
-        : null}
+      <AppShell />
     </RoleGuardProvider>
   );
 }
+
+export default App;

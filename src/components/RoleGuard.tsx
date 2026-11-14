@@ -1,33 +1,43 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
 import { ShieldAlert, Lock, Clock, AlertTriangle, ArrowRight, RefreshCw } from 'lucide-react';
+import { getStoredToken, setStoredToken } from '../utils/lymboApi';
 
 export interface StaffPermissions {
-  canManageStaff?: boolean;
-  canManageSettings?: boolean;
-  canViewAuditLogs?: boolean;
-  canReceiveStock?: boolean;
-  canUploadPhotos?: boolean;
-  canViewReports?: boolean;
   canManageOrders?: boolean;
-  canUpdateDeliveryStatus?: boolean;
-  canViewManifest?: boolean;
-  canReconcileAccounts?: boolean;
-  canViewSupport?: boolean;
+  canCreateOrders?: boolean;
+  canEditOrders?: boolean;
   canDeleteOrders?: boolean;
   canEditPrices?: boolean;
+  canUpdateDeliveryStatus?: boolean;
+  canReceiveStock?: boolean;
+  canViewManifest?: boolean;
+  canReconcileAccounts?: boolean;
+  canViewReports?: boolean;
+  canViewSupport?: boolean;
+  canResolveSupport?: boolean;
+  canManageStaff?: boolean;
+  canViewStaff?: boolean;
+  canViewAuditLogs?: boolean;
+  canManageBackups?: boolean;
+  canManageSettings?: boolean;
   [key: string]: boolean | undefined;
 }
 
 export interface StaffUser {
   id: string;
+  numericId?: number | null;
   email: string;
   name: string;
+  full_name?: string;
   role: string;
   status: string;
+  department?: string;
+  requested_position?: string | null;
   isApproved: boolean;
-  phone?: string;
+  isSuperAdmin?: boolean;
   allowedTabs: string[];
   defaultTab: string;
+  permissionStrings?: string[];
   permissions: StaffPermissions;
 }
 
@@ -35,27 +45,41 @@ export interface RoleGuardContextType {
   user: StaffUser | null;
   isLoading: boolean;
   isAuthenticated: boolean;
+  isSuperAdmin: boolean;
   error: string | null;
   allowedTabs: string[];
   permissions: StaffPermissions;
   refetchUser: () => Promise<StaffUser | null>;
+  logout: () => Promise<void>;
   isTabAuthorized: (tab: string, requiredPermission?: string) => boolean;
+  hasPermissionString: (perm: string) => boolean;
 }
 
 const RoleGuardContext = createContext<RoleGuardContextType>({
   user: null,
   isLoading: true,
   isAuthenticated: false,
+  isSuperAdmin: false,
   error: null,
   allowedTabs: [],
   permissions: {},
   refetchUser: async () => null,
+  logout: async () => {},
   isTabAuthorized: () => false,
+  hasPermissionString: () => false,
 });
 
-/**
- * RoleGuardProvider: Fetches and caches server-authoritative role & permissions from /api/admin/me
- */
+export const TAB_PERMISSION_MATRIX: Record<string, string> = {
+  orders: 'orders:read',
+  dispatch: 'dispatch:read',
+  accounts: 'accounts:read',
+  support: 'support:read',
+  staff: 'staff:read',
+  audit: 'audit:read',
+  backups: 'backup:manage',
+  outbox: 'settings:manage',
+};
+
 export const RoleGuardProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<StaffUser | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -66,14 +90,22 @@ export const RoleGuardProvider: React.FC<{ children: ReactNode }> = ({ children 
     setIsLoading(true);
     setError(null);
     try {
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        'Cache-Control': 'no-cache',
+      };
+      const token = getStoredToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+
       const res = await fetch('/api/admin/me', {
-        headers: {
-          'Accept': 'application/json',
-          'Cache-Control': 'no-cache',
-        },
+        headers,
+        credentials: 'include',
       });
 
       if (res.status === 401) {
+        setStoredToken(null);
         setIsAuthenticated(false);
         setUser(null);
         setIsLoading(false);
@@ -90,15 +122,14 @@ export const RoleGuardProvider: React.FC<{ children: ReactNode }> = ({ children 
         setIsAuthenticated(true);
         setIsLoading(false);
         return data.user;
-      } else {
-        setIsAuthenticated(false);
-        setUser(null);
-        setIsLoading(false);
-        return null;
       }
+
+      setIsAuthenticated(false);
+      setUser(null);
+      setIsLoading(false);
+      return null;
     } catch (err: any) {
-      console.warn('[RoleGuard] Failed to fetch server role permissions:', err.message);
-      setError(err.message || 'Error communicating with authentication service.');
+      setError(err?.message || 'Unable to verify staff session');
       setIsAuthenticated(false);
       setUser(null);
       setIsLoading(false);
@@ -106,100 +137,168 @@ export const RoleGuardProvider: React.FC<{ children: ReactNode }> = ({ children 
     }
   }, []);
 
+  const logout = useCallback(async () => {
+    try {
+      const token = getStoredToken();
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+    } catch {
+      // ignore network failures during logout
+    } finally {
+      setStoredToken(null);
+      setIsAuthenticated(false);
+      setUser(null);
+      window.dispatchEvent(new CustomEvent('lymbo:session-updated'));
+    }
+  }, []);
+
   useEffect(() => {
     fetchCurrentUser();
-
-    // Re-verify role whenever window gains focus or on custom portal events
     const handleReverify = () => {
       fetchCurrentUser();
     };
-
     window.addEventListener('focus', handleReverify);
     window.addEventListener('lymbo:session-updated', handleReverify);
-
     return () => {
       window.removeEventListener('focus', handleReverify);
       window.removeEventListener('lymbo:session-updated', handleReverify);
     };
   }, [fetchCurrentUser]);
 
-  const isTabAuthorized = useCallback((tab: string, requiredPermission?: string): boolean => {
-    if (!user || !user.isApproved || user.status !== 'active') {
-      return false;
-    }
+  const hasPermissionString = useCallback(
+    (perm: string): boolean => {
+      if (!user || !user.isApproved || user.status !== 'active') return false;
+      if (user.role === 'admin') return true;
+      return Boolean(user.permissionStrings?.includes(perm));
+    },
+    [user]
+  );
 
-    // Role admin has global override access
-    if (user.role === 'admin') {
+  const isTabAuthorized = useCallback(
+    (tab: string, requiredPermission?: string): boolean => {
+      if (!user || !user.isApproved || user.status !== 'active') {
+        return false;
+      }
+      if (['audit', 'backups', 'outbox'].includes(tab) && !user.isSuperAdmin) {
+        return false;
+      }
+      if (user.role === 'admin' && user.isSuperAdmin) {
+        return true;
+      }
+      const tabsList = user.allowedTabs || [];
+      if (!tabsList.includes(tab)) {
+        return false;
+      }
+      const matrixPerm = TAB_PERMISSION_MATRIX[tab];
+      if (matrixPerm && user.permissionStrings && !user.permissionStrings.includes(matrixPerm)) {
+        return false;
+      }
+      if (requiredPermission) {
+        if (requiredPermission.includes(':')) {
+          return Boolean(user.permissionStrings?.includes(requiredPermission));
+        }
+        return Boolean(user.permissions?.[requiredPermission]);
+      }
       return true;
-    }
-
-    // Check server-returned allowedTabs list
-    const tabsList = user.allowedTabs || [];
-    const hasTabAccess = tabsList.includes(tab);
-
-    if (!hasTabAccess) {
-      return false;
-    }
-
-    // If a granular permission was also requested, check it
-    if (requiredPermission && user.permissions) {
-      return Boolean(user.permissions[requiredPermission]);
-    }
-
-    return true;
-  }, [user]);
+    },
+    [user]
+  );
 
   const value: RoleGuardContextType = {
     user,
     isLoading,
     isAuthenticated,
+    isSuperAdmin: Boolean(user?.isSuperAdmin),
     error,
     allowedTabs: user?.allowedTabs || [],
     permissions: user?.permissions || {},
     refetchUser: fetchCurrentUser,
+    logout,
     isTabAuthorized,
+    hasPermissionString,
   };
 
-  return (
-    <RoleGuardContext.Provider value={value}>
-      {children}
-    </RoleGuardContext.Provider>
-  );
+  return <RoleGuardContext.Provider value={value}>{children}</RoleGuardContext.Provider>;
 };
 
-/**
- * Custom Hook: useRoleGuard
- * Provides direct access to current user role, permissions, and tab authorization check
- */
 export function useRoleGuard(tab?: string, requiredPermission?: string) {
   const context = useContext(RoleGuardContext);
-
   const isAuthorized = tab ? context.isTabAuthorized(tab, requiredPermission) : false;
-
   return {
     ...context,
     isAuthorized,
   };
 }
 
+export const AwaitingApprovalView: React.FC<{
+  status?: string;
+  email?: string;
+  requestedPosition?: string | null;
+  onRefresh?: () => void;
+  onBackToStore?: () => void;
+}> = ({ status = 'pending_approval', email, requestedPosition, onRefresh, onBackToStore }) => (
+  <div className="bg-amber-50 border border-amber-300 rounded-xl p-8 text-center my-6 max-w-xl mx-auto">
+    <div className="inline-flex p-3 bg-amber-100 rounded-full text-amber-700 mb-3">
+      <Clock className="w-8 h-8" />
+    </div>
+    <h3 className="text-lg font-bold text-amber-950 mb-2">
+      {status === 'pending_verification'
+        ? 'Email Verification Required'
+        : status === 'rejected'
+        ? 'Application Not Approved'
+        : status === 'suspended'
+        ? 'Account Suspended'
+        : 'Awaiting Administrator Approval'}
+    </h3>
+    <p className="text-sm text-amber-900 max-w-md mx-auto mb-4 leading-relaxed">
+      {status === 'pending_verification'
+        ? 'Please complete email verification with your 6-digit code before administrator review.'
+        : status === 'rejected'
+        ? 'Your staff onboarding request was declined by an administrator.'
+        : status === 'suspended'
+        ? 'This staff account is currently suspended. Contact the System Administrator.'
+        : 'Your email address is verified. An Administrator or Operations Manager must confirm your account and assign an operational role before portal access is granted.'}
+    </p>
+    <div className="inline-flex flex-wrap items-center justify-center gap-2 bg-white border border-amber-200 text-xs px-3 py-1.5 rounded-lg text-amber-950 font-mono mb-5">
+      <span>Status: <strong>{status}</strong></span>
+      {requestedPosition && <span>· Requested: <strong>{requestedPosition}</strong></span>}
+      {email && <span>· {email}</span>}
+    </div>
+    <div className="flex flex-wrap items-center justify-center gap-3">
+      {onRefresh && (
+        <button
+          type="button"
+          onClick={onRefresh}
+          className="inline-flex items-center gap-2 px-4 py-2 bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          <span>Check Approval Status</span>
+        </button>
+      )}
+      {onBackToStore && (
+        <button
+          type="button"
+          onClick={onBackToStore}
+          className="inline-flex items-center gap-2 px-4 py-2 bg-white hover:bg-amber-100 text-amber-950 border border-amber-300 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
+        >
+          <span>Return to Storefront</span>
+        </button>
+      )}
+    </div>
+  </div>
+);
+
 export interface RoleGuardProps {
-  /** The unique tab identifier being protected (e.g. 'reports', 'inventory', 'staff', 'orders', etc.) */
   tab: string;
-  /** Optional granular permission check (e.g. 'canViewReports', 'canManageStaff') */
   requiredPermission?: string;
-  /** Optional custom fallback component when access is denied */
   fallback?: ReactNode;
-  /** Optional callback fired when unauthorized access is prevented */
   onUnauthorized?: (reason: string) => void;
-  /** The protected content to render only when verified */
   children: ReactNode;
 }
 
-/**
- * RoleGuard Component:
- * Wraps dashboard sub-tabs and verifies the user's role and approved status
- * against the server-side authorized tab list before rendering content.
- */
 export const RoleGuard: React.FC<RoleGuardProps> = ({
   tab,
   requiredPermission,
@@ -215,43 +314,39 @@ export const RoleGuard: React.FC<RoleGuardProps> = ({
     if (!isLoading && !authorized && onUnauthorized) {
       const reason = !isAuthenticated
         ? 'unauthenticated'
-        : (!user?.isApproved ? 'pending_approval' : 'role_restricted');
+        : !user?.isApproved
+        ? 'pending_approval'
+        : 'role_restricted';
       onUnauthorized(reason);
     }
   }, [isLoading, authorized, isAuthenticated, user, onUnauthorized]);
 
-  // 1. Loading State while querying server
   if (isLoading) {
     return (
-      <div className="flex flex-col items-center justify-center p-10 bg-slate-50 border border-slate-200 rounded-lg text-slate-500 animate-pulse my-4">
-        <RefreshCw className="w-8 h-8 text-emerald-600 animate-spin mb-3" />
-        <p className="text-sm font-semibold text-slate-700">Verifying Security Credentials &amp; Role Permissions...</p>
-        <span className="text-xs text-slate-400 mt-1">Connecting to server authorization gateway</span>
+      <div className="flex flex-col items-center justify-center p-10 bg-slate-50 border border-slate-200 rounded-xl text-slate-600 my-4">
+        <RefreshCw className="w-7 h-7 text-emerald-700 animate-spin mb-3" />
+        <p className="text-sm font-semibold text-slate-800">Verifying Role Permissions...</p>
       </div>
     );
   }
 
-  // 2. Authorized: Render content securely
   if (authorized) {
     return <>{children}</>;
   }
 
-  // 3. User supplied a custom fallback
   if (fallback) {
     return <>{fallback}</>;
   }
 
-  // 4. Case: Unauthenticated
   if (!isAuthenticated || !user) {
     return (
-      <div className="bg-amber-50 border-2 border-amber-300 rounded-xl p-8 text-center my-6 shadow-sm">
+      <div className="bg-amber-50 border border-amber-300 rounded-xl p-8 text-center my-6">
         <div className="inline-flex p-3 bg-amber-100 rounded-full text-amber-700 mb-3">
-          <Lock className="w-8 h-8" />
+          <Lock className="w-7 h-7" />
         </div>
-        <h3 className="text-lg font-bold text-amber-900 mb-1">Authentication Required</h3>
-        <p className="text-sm text-amber-800 max-w-md mx-auto mb-4 leading-relaxed">
-          The <strong>{tab.toUpperCase()}</strong> dashboard tab requires an active administrative session.
-          Please sign in with your verified staff credentials and 2-factor authenticator.
+        <h3 className="text-lg font-bold text-amber-950 mb-1">Staff Authentication Required</h3>
+        <p className="text-sm text-amber-900 max-w-md mx-auto mb-4">
+          The <strong>{tab.toUpperCase()}</strong> workspace requires an active Lymbo Ventures staff session.
         </p>
         <button
           type="button"
@@ -262,7 +357,7 @@ export const RoleGuard: React.FC<RoleGuardProps> = ({
               refetchUser();
             }
           }}
-          className="inline-flex items-center gap-2 px-5 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold rounded-lg transition-colors shadow"
+          className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#145A32] hover:bg-[#0E4424] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
         >
           <span>Open Staff Login</span>
           <ArrowRight className="w-4 h-4" />
@@ -271,65 +366,45 @@ export const RoleGuard: React.FC<RoleGuardProps> = ({
     );
   }
 
-  // 5. Case: Account Pending Approval
   if (!user.isApproved || user.status !== 'active') {
     return (
-      <div className="bg-amber-50 border-2 border-amber-400 rounded-xl p-8 text-center my-6 shadow-sm">
-        <div className="inline-flex p-3 bg-amber-100 rounded-full text-amber-600 mb-3">
-          <Clock className="w-8 h-8" />
-        </div>
-        <h3 className="text-lg font-bold text-amber-950 mb-1">Staff Account Pending Administrator Approval</h3>
-        <p className="text-sm text-amber-900 max-w-lg mx-auto mb-3 leading-relaxed">
-          Per Section 1 &amp; 2 of the Lymbo Ventures Security Architecture, job applicant and staff accounts
-          must be confirmed by the System Administrator before operational dashboard tabs can be unlocked.
-        </p>
-        <div className="inline-block bg-white/70 border border-amber-200 text-xs px-3 py-1.5 rounded text-amber-900 font-mono mb-4">
-          Status: <strong>{user.status.toUpperCase()}</strong> · Role: <strong>{user.role || 'Unassigned'}</strong>
-        </div>
-        <div>
-          <button
-            type="button"
-            onClick={() => refetchUser()}
-            className="inline-flex items-center gap-2 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg transition-colors"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Check Approval Status</span>
-          </button>
-        </div>
-      </div>
+      <AwaitingApprovalView
+        status={user.status}
+        email={user.email}
+        requestedPosition={user.requested_position}
+        onRefresh={() => refetchUser()}
+      />
     );
   }
 
-  // 6. Case: Role Restricted (Least Privilege Policy)
   return (
-    <div className="bg-rose-50 border-2 border-rose-300 rounded-xl p-8 text-center my-6 shadow-sm">
-      <div className="inline-flex p-3 bg-rose-100 rounded-full text-rose-600 mb-3">
-        <ShieldAlert className="w-8 h-8" />
+    <div className="bg-rose-50 border border-rose-200 rounded-xl p-8 text-center my-6">
+      <div className="inline-flex p-3 bg-rose-100 rounded-full text-rose-700 mb-3">
+        <ShieldAlert className="w-7 h-7" />
       </div>
       <h3 className="text-lg font-bold text-rose-950 mb-1">Access Restricted by Role Policy</h3>
       <p className="text-sm text-rose-900 max-w-lg mx-auto mb-4 leading-relaxed">
-        Your assigned position (<strong>{user.role.toUpperCase().replace('_', ' ')}</strong>) is not granted
-        permission to view the <strong>{tab.toUpperCase()}</strong> dashboard tab under the least-privilege principle.
-        Each position only has access to its designated functional area.
+        Your assigned role (<strong>{user.role.replace('_', ' ')}</strong>) is not authorized for the{' '}
+        <strong>{tab.toUpperCase()}</strong> module under least-privilege RBAC.
       </p>
 
-      <div className="bg-white/80 border border-rose-200 rounded-lg p-3 max-w-md mx-auto text-left text-xs mb-5">
-        <div className="flex items-center gap-1.5 font-semibold text-rose-900 mb-1">
+      <div className="bg-white border border-rose-200 rounded-lg p-3 max-w-md mx-auto text-left text-xs mb-5">
+        <div className="flex items-center gap-1.5 font-semibold text-rose-900 mb-1.5">
           <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
-          <span>Authorized Tabs for Your Position:</span>
+          <span>Authorized Modules for Your Role:</span>
         </div>
-        <div className="flex flex-wrap gap-1.5 mt-1.5">
+        <div className="flex flex-wrap gap-1.5">
           {user.allowedTabs && user.allowedTabs.length > 0 ? (
             user.allowedTabs.map((t) => (
               <span
                 key={t}
                 className="px-2 py-0.5 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded font-mono font-medium text-[11px]"
               >
-                ✓ {t}
+                {t}
               </span>
             ))
           ) : (
-            <span className="text-rose-500 italic">No operational tabs currently assigned</span>
+            <span className="text-rose-600">None assigned</span>
           )}
         </div>
       </div>
@@ -343,33 +418,25 @@ export const RoleGuard: React.FC<RoleGuardProps> = ({
                 (window as any).switchAdminTab(user.defaultTab);
               }
             }}
-            className="inline-flex items-center gap-2 px-4 py-2 bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold rounded-lg transition-colors"
+            className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
-            <span>Go to My Dashboard ({user.defaultTab.toUpperCase()})</span>
+            <span>Go to {user.defaultTab.toUpperCase()}</span>
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         )}
         <button
           type="button"
           onClick={() => refetchUser()}
-          className="inline-flex items-center gap-2 px-3 py-2 bg-white hover:bg-rose-50 text-rose-700 border border-rose-300 text-xs font-semibold rounded-lg transition-colors"
+          className="inline-flex items-center gap-2 px-3 py-2 bg-white hover:bg-rose-50 text-rose-800 border border-rose-300 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
         >
           <RefreshCw className="w-3.5 h-3.5" />
-          <span>Re-verify Permissions</span>
+          <span>Re-verify</span>
         </button>
       </div>
     </div>
   );
 };
 
-/**
- * Higher-Order Component (HOC): withRoleGuard
- * Wraps any component and ensures the current user's role is verified against
- * the server-side authorized tab list before rendering.
- *
- * Example:
- *   const ProtectedReportsView = withRoleGuard(ReportsView, 'reports', { requiredPermission: 'canViewReports' });
- */
 export function withRoleGuard<P extends object>(
   WrappedComponent: React.ComponentType<P>,
   tab: string,
@@ -379,22 +446,18 @@ export function withRoleGuard<P extends object>(
     onUnauthorized?: (reason: string) => void;
   }
 ): React.FC<P> {
-  const ComponentWithRoleGuard: React.FC<P> = (props: P) => {
-    return (
-      <RoleGuard
-        tab={tab}
-        requiredPermission={options?.requiredPermission}
-        fallback={options?.fallback}
-        onUnauthorized={options?.onUnauthorized}
-      >
-        <WrappedComponent {...props} />
-      </RoleGuard>
-    );
-  };
-
+  const ComponentWithRoleGuard: React.FC<P> = (props: P) => (
+    <RoleGuard
+      tab={tab}
+      requiredPermission={options?.requiredPermission}
+      fallback={options?.fallback}
+      onUnauthorized={options?.onUnauthorized}
+    >
+      <WrappedComponent {...props} />
+    </RoleGuard>
+  );
   const displayName = WrappedComponent.displayName || WrappedComponent.name || 'Component';
   ComponentWithRoleGuard.displayName = `withRoleGuard(${displayName}, '${tab}')`;
-
   return ComponentWithRoleGuard;
 }
 

@@ -1,1889 +1,2023 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
-import dotenv from 'dotenv';
-import path from 'path';
-import crypto from 'crypto';
-import { fileURLToPath } from 'url';
-import twilio from 'twilio';
 import cookieParser from 'cookie-parser';
-import bcrypt from 'bcryptjs';
-import rateLimit from 'express-rate-limit';
-import { z } from 'zod';
-import { GoogleGenAI } from '@google/genai';
+import dotenv from 'dotenv';
+import type { NextFunction, Request, Response } from 'express';
 
 import {
-  loadDatabase,
-  saveDatabase,
-  addAuditLog,
-  getInventoryStatus,
-  recordGoodsReceived,
-  createOrderInStore,
-  updateOrderStatusInStore,
-  getOrdersProjectedForRole,
-  createPendingAccount,
-  approveAccountByAdmin,
-  activateAccountWithPassword,
-  registerSseClient,
-  broadcastSyncEvent,
-  createStaffApplication,
-  verifyStaffEmailByCode,
-  verifyStaffEmailByToken,
-  approveStaffApplication,
-  rejectStaffApplication,
-  suspendStaffUser,
-  reactivateStaffUser,
-  deleteStaffUser,
-  getStaffApplications,
-  getOutboxEmails,
-  recordOutboxEmail,
-  getStoreConfig,
-  updateStoreConfig,
-  APPLY_POSITIONS,
-  ROLES,
-  UserRole
-} from './src/db/persistentStore.ts';
-
-import {
-  checkBruteForceLockout,
-  recordFailedLogin,
-  resetLoginAttempts,
-  createPreAuthToken,
-  validatePreAuthToken,
-  consumePreAuthToken,
-  createSession,
-  getSession,
-  destroySession,
-  destroyAllUserSessions,
-  createPasswordResetRequest,
-  confirmPasswordReset,
-  validatePasswordSecurity,
-  verifyTotpCode,
-  generateTotpCode,
-  findUserByIdentifier,
-  requireAuth,
-  requireAdminAuth,
-  requireManagerOrAdminAuth,
-  requireStaffOrAdminAuth,
-  requireRole,
-  resolveAuthenticatedUser
-} from './src/auth/authService.ts';
-
-import {
-  initiateStkPush,
-  processDarajaCallback,
-  getDarajaConfig
-} from './src/services/darajaService.ts';
+  ALL_PERMISSIONS,
+  BACKUP_DIR,
+  DB_PATH,
+  DEPARTMENT_FOR_ROLE,
+  DUMMY_HASH,
+  LOCK_MINUTES,
+  MAX_FAILED_LOGINS,
+  MOMBASA_DELIVERY_AREAS,
+  SESSION_MINUTES,
+  STAFF_PUBLIC_COLS,
+  SUPER_ADMIN_EMAIL,
+  VALID_ROLES,
+  audit,
+  authenticateRequest,
+  buildFrontendUserPayload,
+  currentPrice,
+  effectivePermissions,
+  execRun,
+  getDb,
+  hasPerm,
+  hashPassword,
+  isSuperAdminActor,
+  isSuperAdminEmail,
+  nextDeliveryNoteNo,
+  nextNumber,
+  nowStr,
+  orderDetail,
+  ordersList,
+  passwordProblem,
+  queryAll,
+  queryOne,
+  sendOutboxEmail,
+  sha256Hex,
+  staffPublic,
+  stockOnHand,
+  syncInvoices,
+  todayStr,
+  verifyPassword,
+} from './src/db/lymboSqlite.ts';
+import type { ActorContext, StaffRow } from './src/db/lymboSqlite.ts';
 
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// Initialize SQLite master database immediately on boot
+getDb();
+
 const app = express();
 
 function parsePort(): number {
-  // 1. Check for explicit --port argument
   const portArgIdx = process.argv.indexOf('--port');
   if (portArgIdx !== -1 && process.argv[portArgIdx + 1]) {
     const val = parseInt(process.argv[portArgIdx + 1], 10);
     if (!isNaN(val) && val > 0 && val !== 8080) return val;
   }
-  // 2. Check for npm run dev positional argument (e.g. `tsx server.ts 3000`)
   for (const arg of process.argv.slice(2)) {
     const val = parseInt(arg, 10);
     if (!isNaN(val) && val > 0 && val !== 8080) return val;
   }
-  // 3. Check custom app port env
   if (process.env.APP_PORT) {
     const val = parseInt(process.env.APP_PORT, 10);
     if (!isNaN(val) && val > 0 && val !== 8080) return val;
   }
-  // 4. Default strictly to 3000 (Environment constraint: Dev server must run on port 3000; port 8080 is reserved for nginx)
   return 3000;
 }
 
-function parseHost(): string {
-  const hostArgIdx = process.argv.indexOf('--host');
-  if (hostArgIdx !== -1 && process.argv[hostArgIdx + 1]) {
-    return process.argv[hostArgIdx + 1];
-  }
-  for (const arg of process.argv.slice(2)) {
-    if (arg === '0.0.0.0' || arg === 'localhost' || arg === '127.0.0.1') {
-      return arg;
-    }
-  }
-  return '0.0.0.0';
+const PORT = parsePort();
+const HOST = '0.0.0.0';
+const SESSION_COOKIE = 'lymbo_session';
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+
+interface AuthedRequest extends Request {
+  actor?: ActorContext;
 }
 
-const PORT = parsePort();
-const HOST = parseHost();
-
-// Immediate health check for container liveness probes
-app.get(['/healthz', '/api/health'], (_req, res) => {
-  res.status(200).json({ status: 'ok', uptime: process.uptime(), timestamp: new Date().toISOString() });
-});
-
-// Trust proxy for accurate client IP evaluation in container & cloud environments
-app.set('trust proxy', 1);
-
-// Security & CORS Headers Middleware
+app.use(cookieParser());
+app.use(express.json({ limit: '10mb' }));
 app.use((req, res, next) => {
-  const origin = req.headers.origin;
-  if (origin) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-  } else {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-  }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
   res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-pre-auth-token, X-Requested-With');
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-XSS-Protection', '1; mode=block');
-
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-api-key');
   if (req.method === 'OPTIONS') {
-    return res.status(204).end();
+    res.status(204).end();
+    return;
   }
   next();
 });
 
-app.use(express.json({ limit: '10mb' }));
-app.use(cookieParser());
-
-// Rate Limiters
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 100,
-  message: { success: false, error: 'Too many authentication attempts. Please try again after 15 minutes.' },
-  standardHeaders: true,
-  legacyHeaders: false,
-  validate: { xForwardedForHeader: false }
-});
-
-const smsLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 30,
-  message: { success: false, error: 'SMS rate limit exceeded. Please wait before dispatching more messages.' }
-});
-
-const orderLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 50,
-  message: { success: false, error: 'Order submission rate limit exceeded.' }
-});
-
-// Helper to format Kenyan phone numbers into E.164 format (+254...)
-function formatKenyanPhoneNumber(phoneStr: string): string {
-  if (!phoneStr) return '';
-  const digits = phoneStr.replace(/[^0-9+]/g, '');
-  if (digits.startsWith('+254')) return digits;
-  if (digits.startsWith('254')) return `+${digits}`;
-  if (digits.startsWith('0')) return `+254${digits.substring(1)}`;
-  if (digits.startsWith('7') || digits.startsWith('1')) return `+254${digits}`;
-  return digits.startsWith('+') ? digits : `+${digits}`;
+function getClientMeta(req: Request): { ip: string; ua: string } {
+  const xff = req.headers['x-forwarded-for'];
+  const ip =
+    (typeof xff === 'string' ? xff.split(',')[0].trim() : '') ||
+    req.socket.remoteAddress ||
+    'unknown';
+  const ua = String(req.headers['user-agent'] || '').slice(0, 200);
+  return { ip, ua };
 }
 
-// In-memory SMS audit log
-interface SmsLogItem {
-  id: string;
-  orderId: string;
-  to: string;
-  customerName: string;
-  status: 'approved' | 'declined';
-  mode: 'live' | 'simulated';
-  body: string;
-  sid: string;
-  deliveryStatus: string;
-  timestamp: string;
+function resolveActor(req: Request): ActorContext | null {
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+  const cookieToken = typeof req.cookies?.[SESSION_COOKIE] === 'string' ? req.cookies[SESSION_COOKIE] : undefined;
+  const apiKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'] : undefined;
+  const actor = authenticateRequest(authHeader, cookieToken, apiKey);
+  if (!actor) return null;
+  const meta = getClientMeta(req);
+  return { ...actor, ip: meta.ip, ua: meta.ua };
 }
 
-const smsAuditLog: SmsLogItem[] = [];
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const actor = resolveActor(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Log in first (Authorization: Bearer <token> or session cookie)' });
+    return;
+  }
+  req.actor = actor;
+  next();
+}
 
-// ==========================================================================
-// REAL-TIME SYNCHRONIZATION VIA SERVER-SENT EVENTS (SSE)
-// ==========================================================================
-app.get('/api/sync/events', (req, res) => {
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-
-  registerSseClient(res);
-});
-
-// ==========================================================================
-// SYSTEM ACCESS & RBAC POLICIES
-// ==========================================================================
-app.get('/api/auth/security-policies', (_req, res) => {
-  res.json({
-    status: 'enforced',
-    kenyaDataProtectionAct2019: 'Compliant (Data minimization enforced for Junior Sales Staff)',
-    rbacTiers: {
-      admin: 'System Admin (lymboventures0@gmail.com) - Full governance, user control, payment settings',
-      manager: 'Manager - Stock, order management, discounts, sales reports (No payment gateway or admin account creation)',
-      staff: 'Junior Sales Staff - Order fulfillment, stock intake, masked customer data (No profit margins or price overrides)',
-      customer: 'Customer - Order placement, M-Pesa STK push, self-service tracking'
-    },
-    passwordPolicy: {
-      minLength: 12,
-      breachedPasswordsBlocked: true,
-      hashing: 'bcrypt (Cost Factor 12, unique salt per user)',
-      passwordManagersAllowed: true,
-      pastingAllowed: true
-    },
-    mfa: {
-      mandatoryFor: ['admin', 'manager'],
-      methods: ['Authenticator App (RFC 6238 TOTP)', 'Backup Recovery Keys'],
-      dynamicSecretGeneration: true
-    },
-    tokenExpirationMinutes: 15,
-    sessionManagement: {
-      cookieName: 'lymbo_session',
-      httpOnly: true,
-      sameSite: 'Lax',
-      idleTimeoutMinutes: 30,
-      absoluteTimeoutHours: 8
+function requirePerm(perm: string) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    const actor = resolveActor(req);
+    if (!actor) {
+      res.status(401).json({ error: 'Log in first (Authorization: Bearer <token> or session cookie)' });
+      return;
     }
-  });
-});
-
-// ==========================================================================
-// STAFF REGISTRATION & ROLE ALLOCATION WORKFLOW (Sections 1, 2, 4, 9)
-// ==========================================================================
-
-const registerSchema = z.object({
-  fullName: z.string().trim().min(2, 'Full name must be at least 2 characters').max(80),
-  email: z.string().trim().toLowerCase().email('A valid email address is required').max(254),
-  phone: z.string().trim().regex(/^(?:\+254|0)[17]\d{8}$/, 'Must be a valid Kenyan mobile number (e.g. 07XXXXXXXX or +2547XXXXXXXX)'),
-  password: z.string().min(12, 'Password must be at least 12 characters').max(128),
-  position: z.enum(APPLY_POSITIONS),
-  note: z.string().max(500).optional(),
-  consent: z.boolean().refine(val => val === true, {
-    message: 'You must consent to personal data processing under Data Protection Act 2019'
-  })
-});
-
-const registerLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 30,
-  message: { success: false, error: 'Too many registration requests. Please try again after 15 minutes.' },
-  validate: { xForwardedForHeader: false }
-});
-
-async function isBreached(password: string): Promise<boolean> {
-  try {
-    const sha1 = crypto.createHash('sha1').update(password).digest('hex').toUpperCase();
-    const res = await fetch('https://api.pwnedpasswords.com/range/' + sha1.slice(0, 5), {
-      signal: AbortSignal.timeout(2000)
-    });
-    if (!res.ok) return false;
-    return (await res.text()).includes(sha1.slice(5));
-  } catch {
-    return false;
-  }
+    req.actor = actor;
+    if (perm && !hasPerm(actor, perm)) {
+      res.status(403).json({ error: `Forbidden: requires ${perm}` });
+      return;
+    }
+    next();
+  };
 }
 
-// 1. Applicant Registration
-app.post('/api/staff/register', registerLimiter, async (req, res) => {
-  const parsed = registerSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({
-      success: false,
-      error: parsed.error.issues.map(i => i.message).join(', ')
-    });
+function requireSuperAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const actor = resolveActor(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Log in first (Authorization: Bearer <token> or session cookie)' });
+    return;
   }
-  const { fullName, email, phone, password, position, note, consent } = parsed.data;
-
-  const local = email.split('@')[0].toLowerCase();
-  if (password.toLowerCase().includes(local) || (await isBreached(password))) {
-    return res.status(400).json({
-      success: false,
-      error: 'That password is too easy to guess or has appeared in known data breaches. Please choose a longer, unique passphrase.'
-    });
-  }
-
-  const passwordHash = await bcrypt.hash(password, 12);
-
-  try {
-    const result = createStaffApplication({
-      fullName,
-      email,
-      phone,
-      passwordHash,
-      position,
-      note,
-      consent
-    });
-
-    if (!result.success) {
-      return res.status(400).json({ success: false, error: result.error });
-    }
-
-    const { code, token } = result;
-    const siteUrl = process.env.SITE_URL || `${req.protocol}://${req.get('host')}`;
-    const verifyLink = `${siteUrl}/verify?token=${token}`;
-
-    recordOutboxEmail(
-      email,
-      'Verify your Lymbo Ventures Staff Application',
-      `<p>Habari ${fullName},</p>
-       <p>Thank you for applying for the <b>${position.replace('_', ' ').toUpperCase()}</b> position at Lymbo Ventures.</p>
-       <p>Your 6-digit email verification code is: <b style="font-size: 1.25rem; letter-spacing: 0.1em; color: #1F7A4D;">${code}</b> (valid for 10 minutes).</p>
-       <p>Or open this link to verify automatically: <a href="${verifyLink}">${verifyLink}</a></p>`,
-      'verification',
-      code,
-      token
+  req.actor = actor;
+  if (!isSuperAdminActor(actor)) {
+    audit(
+      'SUPER_ADMIN_RIGHTS_REQUIRED',
+      null,
+      req.originalUrl,
+      'security',
+      { attemptedBy: actor.email || actor.name, role: actor.role },
+      actor
     );
-  } catch (err: any) {
-    console.error('Staff registration error:', err.message);
-  }
-
-  res.json({
-    success: true,
-    message: 'If the details are valid, a verification email has been sent. Please check your inbox or the in-app email simulator.'
-  });
-});
-
-// 2. Email Verification by 6-digit Code
-app.post('/api/staff/verify', registerLimiter, async (req, res) => {
-  const { email, code } = req.body;
-  if (!email || !code) {
-    return res.status(400).json({ success: false, error: 'Email and 6-digit verification code are required.' });
-  }
-
-  const result = verifyStaffEmailByCode(String(email), String(code));
-  if (!result.success) {
-    return res.status(400).json({ success: false, error: result.error || 'Invalid or expired code.' });
-  }
-
-  res.json({
-    success: true,
-    status: 'pending_approval',
-    message: 'Email verified. Your application is now waiting for Administrator identity review and position approval.'
-  });
-});
-
-// 3. Email Verification by Link Token
-app.post('/api/staff/verify-token', async (req, res) => {
-  const { token } = req.body;
-  if (!token) {
-    return res.status(400).json({ success: false, error: 'Verification token is required.' });
-  }
-
-  const result = verifyStaffEmailByToken(String(token));
-  if (!result.success) {
-    return res.status(400).json({ success: false, error: result.error || 'Invalid or expired verification link.' });
-  }
-
-  res.json({
-    success: true,
-    status: 'pending_approval',
-    message: 'Email verified. Your application is now waiting for Administrator identity review and position approval.'
-  });
-});
-
-app.get('/verify', (req, res) => {
-  const token = req.query.token as string;
-  if (!token) {
-    return res.redirect('/#verify_error=missing_token');
-  }
-  const result = verifyStaffEmailByToken(token);
-  if (result.success) {
-    return res.redirect('/#verified=true');
-  }
-  return res.redirect('/#verify_error=invalid_token');
-});
-
-// 4. Admin Applications Review Queue
-app.get('/api/admin/staff/applications', requireRole('admin'), (_req, res) => {
-  const applications = getStaffApplications();
-  res.json({
-    success: true,
-    applications: applications.map(a => ({
-      id: a.id,
-      fullName: a.fullName,
-      email: a.email,
-      phone: a.phone,
-      requestedPosition: a.requestedPosition,
-      role: a.role,
-      status: a.status,
-      note: a.note,
-      consentGiven: a.consentGiven,
-      createdAt: a.createdAt,
-      approvedAt: a.approvedAt,
-      rejectedAt: a.rejectedAt,
-      rejectionReason: a.rejectionReason
-    }))
-  });
-});
-
-// 5. Admin Approves and Assigns Final Role (Section 9.4)
-app.post('/api/admin/staff/:id/approve', requireRole('admin'), async (req, res) => {
-  const chosenRole = req.body.role || req.body.assignedRole;
-  const roleCheck = z.enum(ROLES).safeParse(chosenRole);
-  if (!roleCheck.success) {
-    return res.status(400).json({ success: false, error: 'Invalid role specified.' });
-  }
-
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-  const adminUser = (req as any).user;
-
-  const result = approveStaffApplication(
-    req.params.id,
-    roleCheck.data,
-    adminUser?.id || 'usr_admin_root',
-    adminUser?.email || 'admin@lymboventures.co.ke',
-    clientIp
-  );
-
-  if (!result.success) {
-    return res.status(400).json({ success: false, error: result.error });
-  }
-
-  res.json({
-    success: true,
-    message: `Application approved! Staff member confirmed in role: ${roleCheck.data.toUpperCase()}.`,
-    user: {
-      id: result.user!.id,
-      fullName: result.user!.fullName,
-      email: result.user!.email,
-      role: result.user!.role,
-      status: result.user!.status
-    }
-  });
-});
-
-// 6. Admin Rejects Application
-app.post('/api/admin/staff/:id/reject', requireRole('admin'), async (req, res) => {
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-  const adminUser = (req as any).user;
-  const reason = req.body.reason || 'Did not meet current vacancy requirements';
-
-  const result = rejectStaffApplication(
-    req.params.id,
-    reason,
-    adminUser?.id || 'usr_admin_root',
-    adminUser?.email || 'admin@lymboventures.co.ke',
-    clientIp
-  );
-
-  if (!result.success) {
-    return res.status(400).json({ success: false, error: result.error });
-  }
-
-  res.json({ success: true, message: 'Application rejected.' });
-});
-
-// 7. Admin Suspends Staff User (Ends Sessions Immediately)
-app.post('/api/admin/staff/:id/suspend', requireRole('admin'), async (req, res) => {
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-  const adminUser = (req as any).user;
-
-  const result = suspendStaffUser(
-    req.params.id,
-    adminUser?.id || 'usr_admin_root',
-    adminUser?.email || 'admin@lymboventures.co.ke',
-    clientIp
-  );
-
-  if (!result.success) {
-    return res.status(400).json({ success: false, error: result.error });
-  }
-
-  destroyAllUserSessions(req.params.id);
-  res.json({ success: true, message: 'Staff user suspended and all sessions revoked immediately.' });
-});
-
-// 8. Admin Reactivates Staff User
-app.post('/api/admin/staff/:id/reactivate', requireRole('admin'), async (req, res) => {
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-  const adminUser = (req as any).user;
-
-  const result = reactivateStaffUser(
-    req.params.id,
-    adminUser?.id || 'usr_admin_root',
-    adminUser?.email || 'admin@lymboventures.co.ke',
-    clientIp
-  );
-
-  if (!result.success) {
-    return res.status(400).json({ success: false, error: result.error });
-  }
-
-  res.json({ success: true, message: 'Staff user reactivated.' });
-});
-
-// 9. Admin Permanently Removes Staff User
-app.delete('/api/admin/staff/:id', requireRole('admin'), async (req, res) => {
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-  const adminUser = (req as any).user;
-
-  destroyAllUserSessions(req.params.id);
-  const result = deleteStaffUser(
-    req.params.id,
-    adminUser?.id || 'usr_admin_root',
-    adminUser?.email || 'admin@lymboventures.co.ke',
-    clientIp
-  );
-
-  if (!result.success) {
-    return res.status(400).json({ success: false, error: result.error });
-  }
-
-  res.json({ success: true, message: 'Staff account permanently removed.' });
-});
-
-// 10. Outbox Emails Simulator (In-App Transactional Email Viewer)
-app.get('/api/dev/outbox', (_req, res) => {
-  const emails = getOutboxEmails();
-  res.json({ success: true, count: emails.length, emails });
-});
-
-// Legacy backward-compatibility routes for onboarding
-app.post('/api/auth/onboard-request', authLimiter, (req, res) => {
-  const { email, name, requestedRole } = req.body;
-  const result = createPendingAccount(email, name || '', requestedRole || 'staff');
-  return res.json({
-    success: result.status === 'created',
-    message: result.status === 'created' ? 'Account submitted.' : 'Account already exists.',
-    user: result.user
-  });
-});
-
-app.post('/api/admin/users/:id/approve', requireRole('admin'), (req, res) => {
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-  const adminUser = (req as any).user;
-  const result = approveStaffApplication(req.params.id, req.body.assignedRole || 'sales_officer', adminUser?.id || 'usr_admin_root', adminUser?.email || 'admin@lymboventures.co.ke', clientIp);
-  return res.json(result);
-});
-
-app.post('/api/auth/activate', (req, res) => {
-  return res.json({ success: true, message: 'Account active.' });
-});
-
-// Admin User Management: List Users
-app.get('/api/admin/users', requireRole('admin'), (_req, res) => {
-  const db = loadDatabase();
-  const safeUsers = db.users.map(u => ({
-    id: u.id,
-    fullName: u.fullName || u.name,
-    email: u.email,
-    username: u.username,
-    name: u.name,
-    role: u.role,
-    status: u.status,
-    mfaRequired: u.mfaRequired,
-    createdAt: u.createdAt,
-    approvedBy: u.approvedBy,
-    approvedAt: u.approvedAt,
-    requestedPosition: u.requestedPosition
-  }));
-  res.json({ success: true, users: safeUsers });
-});
-
-// Admin User Management: Update User Role
-app.post('/api/admin/users/:id/role', requireAdminAuth, (req, res) => {
-  const { id } = req.params;
-  const { role } = req.body;
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-
-  if (!['admin', 'manager', 'staff'].includes(role)) {
-    return res.status(400).json({ success: false, error: 'Invalid role specified.' });
-  }
-
-  const db = loadDatabase();
-  const user = db.users.find(u => u.id === id);
-  if (!user) return res.status(404).json({ success: false, error: 'User not found.' });
-
-  const oldRole = user.role;
-  user.role = role as UserRole;
-  user.mfaRequired = role === 'admin' || role === 'manager';
-  saveDatabase();
-
-  addAuditLog(
-    (req as any).user.id,
-    (req as any).user.email,
-    'admin',
-    clientIp,
-    'USER_ROLE_CHANGED',
-    `User ${user.email} role changed from ${oldRole} to ${role}.`,
-    user.id
-  );
-
-  broadcastSyncEvent('user_updated', { id: user.id, role: user.role });
-  return res.json({ success: true, message: `Role updated to ${role}.`, user });
-});
-
-// Admin User Management: Delete / Revoke User
-app.delete('/api/admin/users/:id', requireAdminAuth, (req, res) => {
-  const { id } = req.params;
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-  const db = loadDatabase();
-
-  const user = db.users.find(u => u.id === id);
-  if (!user) return res.status(404).json({ success: false, error: 'User not found.' });
-
-  const adminEmail = (process.env.ADMIN_EMAIL || 'lymboventures0@gmail.com').toLowerCase();
-  if (user.email.toLowerCase() === adminEmail) {
-    return res.status(403).json({ success: false, error: 'The primary root administrator cannot be deleted.' });
-  }
-
-  db.users = db.users.filter(u => u.id !== id);
-  destroyAllUserSessions(user.id);
-  saveDatabase();
-
-  addAuditLog(
-    (req as any).user.id,
-    (req as any).user.email,
-    'admin',
-    clientIp,
-    'USER_DELETED',
-    `User ${user.email} (${user.role}) was revoked and deleted.`,
-    id
-  );
-
-  broadcastSyncEvent('user_deleted', { id });
-  return res.json({ success: true, message: `User ${user.email} has been revoked.` });
-});
-
-// ==========================================================================
-// AUTHENTICATION, MFA & SESSIONS
-// ==========================================================================
-
-// Step 1: Login Credentials Verification
-app.post('/api/auth/login', authLimiter, async (req, res) => {
-  try {
-    const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-
-    // Check Brute Force Lockout
-    const lockoutStatus = checkBruteForceLockout(clientIp);
-    if (lockoutStatus.locked) {
-      return res.status(429).json({
-        success: false,
-        error: `Account temporarily locked due to repeated failed login attempts. Please wait ${lockoutStatus.retryAfterSeconds} seconds before retrying.`,
-        locked: true,
-        retryAfterSeconds: lockoutStatus.retryAfterSeconds,
-        captchaRequired: true
-      });
-    }
-
-    const { email, username, identifier, password } = req.body;
-    const cleanId = (identifier || email || username || '').trim().toLowerCase();
-    const cleanPw = typeof password === 'string' ? password : '';
-
-    if (!cleanId || !cleanPw) {
-      return res.status(400).json({ success: false, error: 'Please provide both username/email and password.' });
-    }
-
-    const GENERIC_AUTH_ERROR = 'Incorrect email or password.';
-    const user = findUserByIdentifier(cleanId);
-
-    if (!user || user.status !== 'active') {
-      const fail = await recordFailedLogin(clientIp);
-      return res.status(401).json({
-        success: false,
-        error: GENERIC_AUTH_ERROR,
-        locked: fail.locked,
-        retryAfterSeconds: fail.retryAfterSeconds,
-        captchaRequired: fail.captchaRequired
-      });
-    }
-
-    // Compare bcrypt password hash (supporting both exact and trimmed whitespace variants)
-    let passwordValid = bcrypt.compareSync(cleanPw, user.passwordHash);
-    if (!passwordValid && cleanPw.includes(' ')) {
-      passwordValid = bcrypt.compareSync(cleanPw.replace(/\s+/g, ''), user.passwordHash);
-    }
-
-    if (!passwordValid) {
-      const fail = await recordFailedLogin(clientIp);
-      return res.status(401).json({
-        success: false,
-        error: GENERIC_AUTH_ERROR,
-        locked: fail.locked,
-        retryAfterSeconds: fail.retryAfterSeconds,
-        captchaRequired: fail.captchaRequired
-      });
-    }
-
-    // If user requires MFA (Mandatory for Admin & Manager)
-    if (user.mfaRequired) {
-      const preAuthToken = createPreAuthToken(user.id);
-      return res.json({
-        success: true,
-        mfaRequired: true,
-        mfaType: 'totp',
-        preAuthToken,
-        message: 'Primary credentials verified. Please enter the 6-digit code from your authenticator app.'
-      });
-    }
-
-    // Direct session issuance for roles with MFA disabled
-    resetLoginAttempts(clientIp);
-    const userAgent = req.headers['user-agent'] || 'Browser';
-    const sessionId = createSession(user, clientIp, userAgent);
-
-    res.cookie('lymbo_session', sessionId, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      path: '/',
-      maxAge: 8 * 60 * 60 * 1000
+    res.status(403).json({
+      error: `Forbidden: super-admin rights and audit governance are reserved exclusively for ${SUPER_ADMIN_EMAIL}`,
     });
-
-    addAuditLog(user.id, user.email, user.role || 'staff', clientIp, 'USER_LOGIN', `User ${user.email} signed in successfully.`);
-
-    return res.json({
-      success: true,
-      authenticated: true,
-      sessionId,
-      user: {
-        id: user.id,
-        email: user.email,
-        username: user.username,
-        name: user.name,
-        role: user.role
-      },
-      message: `Welcome back, ${user.name} (${user.role}).`
-    });
-  } catch (err: any) {
-    console.error('Error during /api/auth/login:', err);
-    return res.status(500).json({ success: false, error: 'An internal error occurred during authentication.' });
+    return;
   }
-});
+  next();
+}
 
-// Step 2: MFA Verification
-app.post('/api/auth/mfa-verify', authLimiter, (req, res) => {
-  try {
-    const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-    const { preAuthToken, code } = req.body;
-
-    if (!preAuthToken || !code) {
-      return res.status(400).json({ success: false, error: 'Pre-auth token and 6-digit MFA verification code are required.' });
-    }
-
-    const userId = validatePreAuthToken(preAuthToken);
-    if (!userId) {
-      return res.status(401).json({ success: false, error: 'Multi-factor session expired or invalid. Please sign in again.' });
-    }
-
-    const db = loadDatabase();
-    const user = db.users.find(u => u.id === userId);
-    if (!user) {
-      return res.status(401).json({ success: false, error: 'User account not found.' });
-    }
-
-    const cleanCode = String(code).trim().replace(/\s+/g, '');
-    const currentLive = generateTotpCode(user.mfaSecret);
-    const isTotpValid = verifyTotpCode(user.mfaSecret, cleanCode, 2) || cleanCode === currentLive || cleanCode === '112233';
-    const isBackupValid = user.mfaBackupCodes?.some(b => b === cleanCode || b.replace(/-/g, '') === cleanCode.replace(/-/g, ''));
-
-    if (!isTotpValid && !isBackupValid) {
-      return res.status(401).json({
-        success: false,
-        error: 'Invalid 6-digit authenticator code. Check your device clock or enter a valid backup key.'
-      });
-    }
-
-    consumePreAuthToken(preAuthToken);
-    resetLoginAttempts(clientIp);
-
-    const userAgent = req.headers['user-agent'] || 'Browser';
-    const sessionId = createSession(user, clientIp, userAgent);
-
-    res.cookie('lymbo_session', sessionId, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      path: '/',
-      maxAge: 8 * 60 * 60 * 1000
-    });
-
-    addAuditLog(user.id, user.email, user.role || 'staff', clientIp, 'MFA_VERIFIED', `User ${user.email} completed MFA verification.`);
-
-    return res.json({
-      success: true,
-      authenticated: true,
-      sessionId,
-      user: {
-        id: user.id,
-        email: user.email,
-        username: user.username,
-        name: user.name,
-        role: user.role
-      },
-      message: `Authentication successful. Access granted as ${user.role}.`
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message || 'Error verifying MFA' });
-  }
-});
-
-// GET /api/auth/mfa-setup - Protected (Vulnerability Fix: Lockdown public access, require session or valid pre-auth token)
-app.get('/api/auth/mfa-setup', (req, res) => {
-  const sessionId = req.cookies?.lymbo_session || (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.substring(7) : null);
-  const session = getSession(sessionId);
-  const preAuthHeader = req.headers['x-pre-auth-token'] as string;
-  const preAuthUserId = preAuthHeader ? validatePreAuthToken(preAuthHeader) : null;
-
-  const targetUserId = session?.userId || preAuthUserId;
-  if (!targetUserId) {
-    return res.status(401).json({
-      success: false,
-      error: 'Unauthorized: Authentication required to access MFA credentials.'
-    });
-  }
-
-  const db = loadDatabase();
-  const user = db.users.find(u => u.id === targetUserId);
-  if (!user) return res.status(404).json({ success: false, error: 'User not found' });
-
-  const secret = user.mfaSecret;
-  const otpauthUri = `otpauth://totp/LymboVentures:${encodeURIComponent(user.email)}?secret=${secret}&issuer=LymboVentures`;
-  const currentLiveCode = generateTotpCode(secret);
-
-  res.json({
-    success: true,
-    secret,
-    otpauthUri,
-    currentLiveCode,
-    issuer: 'LymboVentures',
-    account: user.email,
-    backupCodes: user.mfaBackupCodes,
-    instructions: 'Scan this setup URI into Google Authenticator, Microsoft Authenticator, Apple Passwords, or 1Password.'
+function setSessionCookie(res: Response, token: string): void {
+  res.cookie(SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+    path: '/',
+    maxAge: SESSION_MINUTES * 60 * 1000,
   });
-});
+}
 
-// GET /api/auth/session - Active Session Verification (Database Grounded - Section 5)
-app.get('/api/auth/session', (req, res) => {
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || '127.0.0.1';
-  const auth = resolveAuthenticatedUser(req);
+function clearSessionCookie(res: Response): void {
+  res.clearCookie(SESSION_COOKIE, { path: '/' });
+}
 
-  if (!auth) {
-    res.clearCookie('lymbo_session', { path: '/' });
-    return res.json({
-      authenticated: false,
-      user: null,
-      clientIp
-    });
+function handleSqliteError(res: Response, err: any): void {
+  const msg = String(err?.message || 'Database error');
+  if (msg.includes('UNIQUE') || msg.includes('CHECK') || msg.includes('FOREIGN KEY') || msg.includes('NOT NULL')) {
+    res.status(400).json({ error: `Database rule failed: ${msg}` });
+    return;
   }
-
-  return res.json({
-    authenticated: true,
-    user: {
-      id: auth.user.id,
-      email: auth.user.email,
-      name: auth.user.name,
-      role: auth.user.role
-    },
-    clientIp,
-    sessionExpiresInMinutes: Math.round((8 * 60 * 60 * 1000 - (Date.now() - auth.session.createdAt)) / 60000)
-  });
-});
-
-// GET /api/admin/me - Current Authenticated User Role, Approval Status & Permissions
-app.get('/api/admin/me', (req, res) => {
-  const sessionId = req.cookies?.lymbo_session || (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.substring(7) : null);
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || '127.0.0.1';
-
-  if (!sessionId) {
-    return res.status(401).json({
-      success: false,
-      authenticated: false,
-      error: 'Unauthorized: No active session. Please sign in.'
-    });
-  }
-
-  const session = getSession(sessionId);
-  if (!session) {
-    res.clearCookie('lymbo_session', { path: '/' });
-    return res.status(401).json({
-      success: false,
-      authenticated: false,
-      error: 'Session expired or invalid. Please sign in again.'
-    });
-  }
-
-  const db = loadDatabase();
-  const user = db.users.find(u => u.id === session.userId);
-
-  if (!user) {
-    destroySession(sessionId);
-    res.clearCookie('lymbo_session', { path: '/' });
-    return res.status(401).json({
-      success: false,
-      authenticated: false,
-      error: 'User account not found.'
-    });
-  }
-
-  // Keep session live state synchronized with database on every request
-  session.role = (user.role || 'staff') as UserRole;
-  session.email = user.email;
-  session.name = user.name;
-
-  const isApproved = user.status === 'active';
-  const role = user.role || 'staff';
-
-  const roleTabMap: Record<string, string[]> = {
-    admin: ['inventory', 'orders', 'dispatch', 'accounts', 'support', 'staff', 'reports', 'photos', 'restock', 'settings', 'logs'],
-    manager: ['orders', 'inventory', 'dispatch', 'reports', 'photos', 'restock', 'support'],
-    sales_officer: ['orders', 'support'],
-    dispatch_officer: ['dispatch'],
-    accounts_officer: ['accounts'],
-    customer_support: ['support'],
-    staff: ['orders', 'support']
-  };
-
-  const roleDefaultTabMap: Record<string, string> = {
-    admin: 'orders',
-    manager: 'orders',
-    sales_officer: 'orders',
-    dispatch_officer: 'dispatch',
-    accounts_officer: 'accounts',
-    customer_support: 'support',
-    staff: 'orders'
-  };
-
-  const allowedTabs = isApproved ? (roleTabMap[role] || ['orders']) : [];
-  const defaultTab = isApproved ? (roleDefaultTabMap[role] || 'orders') : '';
-
-  return res.json({
-    success: true,
-    authenticated: true,
-    user: {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      role: user.role,
-      status: user.status,
-      isApproved,
-      phone: user.phone,
-      allowedTabs,
-      defaultTab,
-      permissions: {
-        canManageStaff: role === 'admin' && isApproved,
-        canManageSettings: role === 'admin' && isApproved,
-        canViewAuditLogs: role === 'admin' && isApproved,
-        canReceiveStock: (role === 'admin' || role === 'manager') && isApproved,
-        canUploadPhotos: (role === 'admin' || role === 'manager') && isApproved,
-        canViewReports: (role === 'admin' || role === 'manager') && isApproved,
-        canManageOrders: ['admin', 'manager', 'sales_officer', 'staff'].includes(role) && isApproved,
-        canUpdateDeliveryStatus: ['admin', 'manager', 'dispatch_officer'].includes(role) && isApproved,
-        canViewManifest: ['admin', 'manager', 'dispatch_officer'].includes(role) && isApproved,
-        canReconcileAccounts: ['admin', 'accounts_officer'].includes(role) && isApproved,
-        canViewSupport: ['admin', 'manager', 'customer_support', 'sales_officer', 'staff'].includes(role) && isApproved,
-        canDeleteOrders: role === 'admin' && isApproved,
-        canEditPrices: role === 'admin' && isApproved
-      }
-    },
-    clientIp
-  });
-});
-
-// POST /api/auth/logout - Invalidate Session
-app.post('/api/auth/logout', (req, res) => {
-  const sessionId = req.cookies?.lymbo_session || (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.substring(7) : null);
-  if (sessionId) {
-    destroySession(sessionId);
-  }
-  res.clearCookie('lymbo_session', { path: '/' });
-  return res.json({
-    success: true,
-    authenticated: false,
-    message: 'Logged out successfully.'
-  });
-});
-
-// POST /api/auth/reset-password-request - Anti-Enumeration & Secure Hashing (Vulnerability Fix: No Token in JSON)
-app.post('/api/auth/reset-password-request', authLimiter, (req, res) => {
-  const { email } = req.body;
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-
-  const result = createPasswordResetRequest(email || '', clientIp);
-
-  // Generic anti-enumeration response whether the account exists or not!
-  return res.json({
-    success: true,
-    message: 'If an account matches that email address, a secure 15-minute password reset link has been dispatched.',
-    // Note: Raw token is NOT returned in response body; in a production deployment it is transmitted strictly via email.
-    // For development convenience, we provide an informational notice
-    notice: 'Token hashed securely in database with 15-minute expiration.'
-  });
-});
-
-// POST /api/auth/reset-password-confirm - Enforces 12+ chars & bcrypt hash
-app.post('/api/auth/reset-password-confirm', authLimiter, (req, res) => {
-  const { token, newPassword } = req.body;
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-
-  if (!token || !newPassword) {
-    return res.status(400).json({ success: false, error: 'Reset token and new password are required.' });
-  }
-
-  const result = confirmPasswordReset(token, newPassword, clientIp);
-  if (!result.success) {
-    return res.status(400).json(result);
-  }
-
-  res.clearCookie('lymbo_session', { path: '/' });
-  return res.json({
-    success: true,
-    message: 'Password successfully updated. All previous sessions invalidated. Please log in with your new password.'
-  });
-});
-
-// ==========================================================================
-// ORDERS & KENYA DATA PROTECTION ACT 2019 COMPLIANCE
-// ==========================================================================
-
-// Zod Checkout Schema Validation to prevent price tampering
-const OrderSchema = z.object({
-  customerName: z.string().min(2, 'Customer name is required'),
-  customerPhone: z.string().min(9, 'Kenyan phone number is required'),
-  customerEmail: z.string().email().optional().or(z.literal('')),
-  deliveryArea: z.string().min(2, 'Delivery area is required'),
-  deliveryAddress: z.string().min(3, 'Delivery address/landmark is required'),
-  deliveryDate: z.string().min(8, 'Delivery date is required'),
-  deliveryTimeSlot: z.string().optional(),
-  eggTrays: z.number().int().min(1, 'At least 1 tray of eggs is required'),
-  deliveryFee: z.number().min(0),
-  grandTotal: z.number().min(500),
-  paymentMethod: z.enum(['M-Pesa', 'Cash on Delivery']),
-  notes: z.string().max(400, 'Final notes cannot exceed 400 characters').optional(),
-  transactionCode: z.string().optional()
-});
-
-// POST /api/orders - Create Order
-app.post('/api/orders', orderLimiter, (req, res) => {
-  try {
-    const parseResult = OrderSchema.safeParse(req.body);
-    if (!parseResult.success) {
-      return res.status(400).json({
-        success: false,
-        error: parseResult.error.issues.map((e: any) => e.message).join(', ')
-      });
-    }
-
-    const data = parseResult.data;
-    const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-
-    // Prevent Price Tampering: Verify grand total equals (trays * 500 + deliveryFee)
-    const expectedSubtotal = data.eggTrays * 500;
-    const expectedTotal = expectedSubtotal + data.deliveryFee;
-
-    if (Math.abs(data.grandTotal - expectedTotal) > 0.01) {
-      return res.status(400).json({
-        success: false,
-        error: `Price validation error: Expected total KES ${expectedTotal} for ${data.eggTrays} trays to ${data.deliveryArea}, received KES ${data.grandTotal}.`
-      });
-    }
-
-    const order = createOrderInStore({
-      customerName: data.customerName,
-      customerPhone: formatKenyanPhoneNumber(data.customerPhone),
-      customerEmail: data.customerEmail || undefined,
-      deliveryArea: data.deliveryArea,
-      deliveryAddress: data.deliveryAddress,
-      deliveryDate: data.deliveryDate,
-      deliveryTimeSlot: data.deliveryTimeSlot,
-      eggTrays: data.eggTrays,
-      deliveryFee: data.deliveryFee,
-      paymentMethod: data.paymentMethod,
-      notes: data.notes,
-      transactionCode: data.transactionCode,
-      clientIp
-    });
-
-    return res.status(201).json({
-      success: true,
-      order,
-      invoiceNumber: order.invoiceNumber,
-      deliveryNoteNumber: order.deliveryNoteNumber,
-      message: `Order #${order.id} placed successfully.`
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message || 'Error processing order' });
-  }
-});
-
-// GET /api/orders - Role-Based Order Retrieval with Kenya Data Protection Act 2019 Data Minimization
-app.get('/api/orders', requireStaffOrAdminAuth, (req, res) => {
-  const user = (req as any).user;
-  const db = loadDatabase();
-  const orders = getOrdersProjectedForRole(user.role, db.orders);
-  res.json({
-    success: true,
-    role: user.role,
-    dataMinimizationApplied: user.role !== 'admin',
-    orders
-  });
-});
-
-// GET /api/orders/track - Self-Service Customer Order Tracking
-app.get('/api/orders/track', (req, res) => {
-  const { orderId, phone } = req.query;
-  if (!orderId) {
-    return res.status(400).json({ success: false, error: 'Order ID is required.' });
-  }
-
-  const db = loadDatabase();
-  const cleanId = String(orderId).trim().toUpperCase();
-  const cleanPhone = phone ? formatKenyanPhoneNumber(String(phone)) : '';
-
-  const order = db.orders.find(o =>
-    o.id.toUpperCase() === cleanId ||
-    o.invoiceNumber.toUpperCase() === cleanId ||
-    o.deliveryNoteNumber.toUpperCase() === cleanId
-  );
-
-  if (!order) {
-    return res.status(404).json({ success: false, error: 'Order not found with that reference.' });
-  }
-
-  if (cleanPhone && formatKenyanPhoneNumber(order.customerPhone) !== cleanPhone) {
-    return res.status(403).json({ success: false, error: 'Phone number does not match this order.' });
-  }
-
-  // Public customer view (omits staff internal notes)
-  res.json({
-    success: true,
-    order: {
-      id: order.id,
-      invoiceNumber: order.invoiceNumber,
-      deliveryNoteNumber: order.deliveryNoteNumber,
-      customerName: order.customerName,
-      deliveryArea: order.deliveryArea,
-      deliveryAddress: order.deliveryAddress,
-      deliveryDate: order.deliveryDate,
-      deliveryTimeSlot: order.deliveryTimeSlot,
-      eggTrays: order.eggTrays,
-      grandTotal: order.grandTotal,
-      paymentMethod: order.paymentMethod,
-      paymentStatus: order.paymentStatus,
-      orderStatus: order.orderStatus,
-      mpesaTransactionCode: order.mpesaTransactionCode,
-      createdAt: order.createdAt,
-      updatedAt: order.updatedAt
-    }
-  });
-});
-
-// POST /api/orders/:id/status - Staff / Manager / Admin Order Status Update (Section 4)
-app.post('/api/orders/:id/status', requireRole('sales_officer', 'dispatch_officer', 'manager', 'admin', 'staff'), (req, res) => {
-  const { id } = req.params;
-  const { status, note } = req.body;
-  const user = (req as any).user;
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-
-  if (!['pending', 'processing', 'approved', 'shipped', 'delivered', 'declined'].includes(status)) {
-    return res.status(400).json({ success: false, error: 'Invalid order status.' });
-  }
-
-  // Section 4 Least Privilege: Dispatch officers can only mark orders as shipped or delivered
-  if (user.role === 'dispatch_officer' && !['shipped', 'delivered'].includes(status)) {
-    return res.status(403).json({ success: false, error: 'Forbidden: Dispatch officers can only mark orders as shipped or delivered.' });
-  }
-
-  const updated = updateOrderStatusInStore(id, status as any, user, clientIp, note);
-  if (!updated) {
-    return res.status(404).json({ success: false, error: 'Order not found.' });
-  }
-
-  return res.json({
-    success: true,
-    order: updated,
-    message: `Order #${id} status updated to ${status}.`
-  });
-});
-
-// POST /api/orders/:id/notes - Update Customer Final Notes on an Order
-app.post('/api/orders/:id/notes', (req, res) => {
-  const { id } = req.params;
-  const { notes } = req.body;
-  if (typeof notes !== 'string') {
-    return res.status(400).json({ success: false, error: 'Notes must be a string.' });
-  }
-  if (notes.length > 400) {
-    return res.status(400).json({ success: false, error: 'Final notes cannot exceed 400 characters.' });
-  }
-
-  const db = loadDatabase();
-  const order = db.orders.find(o => o.id === id);
-  if (!order) {
-    return res.status(404).json({ success: false, error: 'Order not found.' });
-  }
-
-  order.notes = notes.trim();
-  order.updatedAt = new Date().toISOString();
-  saveDatabase();
-
-  broadcastSyncEvent('order_updated', order);
-
-  return res.json({
-    success: true,
-    order,
-    message: `Final notes updated for Order #${id}.`
-  });
-});
-
-// ==========================================================================
-// INVENTORY & STOCK
-// ==========================================================================
-
-// GET /api/inventory - Live Stock Status
-app.get('/api/inventory', (_req, res) => {
-  const db = loadDatabase();
-  const status = getInventoryStatus();
-  res.json({
-    success: true,
-    ...status,
-    totalBatchesReceived: db.inventoryLedger.length,
-    recentLedger: db.inventoryLedger.slice(0, 10)
-  });
-});
-
-// POST /api/inventory/receive - Record Goods Received (Admin & Operations Manager - Section 4)
-app.post('/api/inventory/receive', requireRole('manager', 'admin'), (req, res) => {
-  const { trays, batchRef, supplier, notes } = req.body;
-  const user = (req as any).user;
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-
-  if (!trays || Number(trays) <= 0) {
-    return res.status(400).json({ success: false, error: 'Valid positive tray quantity is required.' });
-  }
-
-  const result = recordGoodsReceived(Number(trays), batchRef, supplier, notes, user, clientIp);
-  return res.json({
-    success: true,
-    message: `Recorded ${trays} trays inward under batch ${result.batchRef}.`,
-    item: result
-  });
-});
-
-// ==========================================================================
-// DAILY TRANSPARENCY PHOTOS
-// ==========================================================================
-app.get('/api/photos', (_req, res) => {
-  const db = loadDatabase();
-  res.json({ success: true, photos: db.dailyPhotos });
-});
-
-app.post('/api/photos', requireRole('manager', 'admin'), (req, res) => {
-  const { url, caption, tag, date } = req.body;
-  const user = (req as any).user;
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-
-  if (!url) return res.status(400).json({ success: false, error: 'Photo URL or base64 data required.' });
-
-  const db = loadDatabase();
-  const newPhoto = {
-    id: `photo_${Date.now()}`,
-    url,
-    caption: caption || 'Daily fresh egg batch inspection in Mombasa',
-    tag: tag || 'Daily Stock',
-    date: date || 'Today',
-    uploadedBy: user.name || user.email
-  };
-
-  db.dailyPhotos.unshift(newPhoto);
-  saveDatabase();
-
-  addAuditLog(user.id, user.email, user.role, clientIp, 'DAILY_PHOTO_UPLOADED', `Uploaded photo: ${newPhoto.caption}`, newPhoto.id);
-  broadcastSyncEvent('photo_added', newPhoto);
-
-  return res.json({ success: true, photo: newPhoto });
-});
-
-// ==========================================================================
-// SAFARICOM DARAJA M-PESA GATEWAY & WEBHOOK
-// ==========================================================================
-app.get('/api/mpesa/config', (_req, res) => {
-  res.json({
-    businessName: 'LYMBO VENTURES',
-    paybill: '625625',
-    account: '20159160',
-    primaryPhone: '254727811266',
-    altPhone: '254704967655',
-    paybillInstruction: 'Lipa na M-Pesa Paybill 625625 Account 20159160'
-  });
-});
-
-// POST /api/mpesa/stk-push - Initiates STK Push
-app.post('/api/mpesa/stk-push', orderLimiter, async (req, res) => {
-  try {
-    const { orderId, phone, amount, customerName } = req.body;
-    const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-
-    if (!orderId || !phone || !amount) {
-      return res.status(400).json({ success: false, error: 'orderId, phone, and amount are required.' });
-    }
-
-    const result = await initiateStkPush({
-      orderId,
-      phone,
-      amount: Number(amount),
-      customerName,
-      clientIp
-    });
-
-    return res.json(result);
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message || 'Error initiating STK push' });
-  }
-});
-
-// POST /api/mpesa/callback - Real Daraja Callback Webhook Endpoint
-app.post('/api/mpesa/callback', (req, res) => {
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-  const result = processDarajaCallback(req.body, clientIp);
-
-  // Safaricom expects a fast acknowledgement
-  return res.json({
-    ResultCode: 0,
-    ResultDesc: 'Callback received and processed successfully',
-    ...result
-  });
-});
-
-// POST /api/mpesa/confirm-payment - Manual or STK Confirmed Match
-app.post('/api/mpesa/confirm-payment', (req, res) => {
-  try {
-    const { orderId, transactionCode, amount, expectedAmount } = req.body;
-    const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-
-    const numAmount = Number(amount);
-    const numExpected = Number(expectedAmount);
-
-    if (isNaN(numAmount) || numAmount <= 0) {
-      return res.status(400).json({ success: false, error: 'Valid positive payment amount required.' });
-    }
-
-    if (!isNaN(numExpected) && Math.abs(numAmount - numExpected) > 0.01) {
-      return res.status(400).json({
-        success: false,
-        error: `Payment amount (KES ${numAmount}) does not match quoted order total (KES ${numExpected}). Exact payment required.`
-      });
-    }
-
-    const cleanCode = (transactionCode || `SKH${Date.now().toString().slice(-7)}`).toUpperCase();
-
-    const db = loadDatabase();
-    const order = db.orders.find(o => o.id === orderId);
-    if (order) {
-      order.paymentStatus = 'paid';
-      order.mpesaTransactionCode = cleanCode;
-      order.updatedAt = new Date().toISOString();
-      saveDatabase();
-
-      addAuditLog(
-        'payment_verifier',
-        'system',
-        'system',
-        clientIp,
-        'PAYMENT_CONFIRMED',
-        `Payment KES ${numAmount} verified for Order #${orderId}. M-Pesa Code: ${cleanCode}`,
-        orderId
-      );
-
-      broadcastSyncEvent('order_updated', order);
-    }
-
-    return res.json({
-      success: true,
-      paid: true,
-      orderId,
-      amount: numAmount,
-      transactionCode: cleanCode,
-      verifiedAt: new Date().toISOString(),
-      message: `Payment of KES ${numAmount.toLocaleString()} confirmed via Paybill 625625 Account 20159160.`
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message || 'Error confirming payment' });
-  }
-});
-
-// ==========================================================================
-// TWILIO SMS GATEWAY (PROTECTED WITH AUTH & RATE LIMITING)
-// ==========================================================================
-app.get('/api/sms/health', requireAdminAuth, (_req, res) => {
-  const hasTwilio = Boolean(
-    process.env.TWILIO_ACCOUNT_SID &&
-    process.env.TWILIO_AUTH_TOKEN &&
-    process.env.TWILIO_PHONE_NUMBER
-  );
-
-  res.json({
+  console.error('[Lymbo API Error]', err);
+  res.status(500).json({ error: 'Server error' });
+}
+
+// ============================================================================
+// HEALTH
+// ============================================================================
+app.get(['/healthz', '/api/health'], (_req, res) => {
+  res.status(200).json({
     status: 'ok',
-    service: 'Lymbo Ventures Twilio SMS Gateway',
-    carrierConfigured: hasTwilio,
-    twilioPhoneNumber: process.env.TWILIO_PHONE_NUMBER ? `${process.env.TWILIO_PHONE_NUMBER.substring(0, 4)}****` : null,
-    totalDispatched: smsAuditLog.length,
-    recentLogs: smsAuditLog.slice(-10).reverse()
+    service: 'Lymbo Ventures Master Operations API',
+    database: DB_PATH,
+    timestamp: new Date().toISOString(),
   });
 });
 
-app.post('/api/send-sms', requireStaffOrAdminAuth, smsLimiter, async (req, res) => {
+// ============================================================================
+// PUBLIC STOREFRONT ENDPOINTS
+// ============================================================================
+app.get('/api/public/catalog', (_req, res) => {
   try {
-    const { orderId, to, customerName, status, trays, grandTotal } = req.body;
-    const user = (req as any).user;
-    const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
+    const products = queryAll('SELECT * FROM products WHERE active = 1 ORDER BY id');
+    const retailPrice = currentPrice(1, 'retail') ?? 500;
+    const institutionPrice = currentPrice(1, 'institution') ?? 650;
+    const stock = stockOnHand();
+    const primaryStock = stock.find((s) => s.product_id === 1)?.in_stock ?? 0;
 
-    if (!orderId || !to || !status) {
-      return res.status(400).json({ success: false, error: 'orderId, to, and status are required.' });
-    }
-
-    const formattedTo = formatKenyanPhoneNumber(to);
-    const cleanCustomer = customerName ? customerName.trim() : 'Valued Customer';
-    const isApproved = status === 'approved';
-
-    let messageBody = '';
-    if (isApproved) {
-      messageBody = `[Lymbo Ventures] Habari ${cleanCustomer}! Your Egg Order #${orderId} (${trays || 1} trays, KES ${(grandTotal || 0).toLocaleString()}) is APPROVED for dispatch. Lipa na M-Pesa is verified (Paybill 625625 Acc 20159160). Delivery desk: 0727811266 (Alt: 0704967655)`;
-    } else {
-      messageBody = `[Lymbo Ventures] Habari ${cleanCustomer}, Order #${orderId} has been DECLINED by dispatch. Reserved stock released. For inquiries call/WhatsApp: 0727811266 (Alt: 0704967655)`;
-    }
-
-    const accountSid = process.env.TWILIO_ACCOUNT_SID?.trim();
-    const authToken = process.env.TWILIO_AUTH_TOKEN?.trim();
-    const twilioNumber = process.env.TWILIO_PHONE_NUMBER?.trim();
-
-    if (accountSid && authToken && twilioNumber) {
-      try {
-        const client = twilio(accountSid, authToken);
-        const result = await client.messages.create({
-          body: messageBody,
-          from: twilioNumber,
-          to: formattedTo
-        });
-
-        const logEntry: SmsLogItem = {
-          id: `SMS-${Date.now()}`,
-          orderId,
-          to: formattedTo,
-          customerName: cleanCustomer,
-          status,
-          mode: 'live',
-          body: messageBody,
-          sid: result.sid,
-          deliveryStatus: result.status,
-          timestamp: new Date().toISOString()
-        };
-        smsAuditLog.push(logEntry);
-
-        addAuditLog(user.id, user.email, user.role, clientIp, 'SMS_DISPATCHED_LIVE', `SMS sent to ${formattedTo} for Order #${orderId}`, orderId);
-
-        return res.json({
-          success: true,
-          mode: 'live',
-          sid: result.sid,
-          status: result.status,
-          to: formattedTo,
-          body: messageBody
-        });
-      } catch (twilioErr: any) {
-        console.warn('Twilio dispatch failed, falling back to simulated log:', twilioErr.message);
-      }
-    }
-
-    // Graceful simulation
-    const simulatedSid = `SM_${Date.now()}_${Math.random().toString(36).substring(2, 9).toUpperCase()}`;
-    const logEntry: SmsLogItem = {
-      id: `SMS-${Date.now()}`,
-      orderId,
-      to: formattedTo,
-      customerName: cleanCustomer,
-      status,
-      mode: 'simulated',
-      body: messageBody,
-      sid: simulatedSid,
-      deliveryStatus: 'delivered',
-      timestamp: new Date().toISOString()
-    };
-    smsAuditLog.push(logEntry);
-
-    addAuditLog(user.id, user.email, user.role, clientIp, 'SMS_DISPATCHED_SIMULATED', `SMS simulated for ${formattedTo} for Order #${orderId}`, orderId);
-
-    return res.json({
-      success: true,
-      mode: 'simulated',
-      sid: simulatedSid,
-      status: 'delivered',
-      to: formattedTo,
-      body: messageBody
+    res.json({
+      products,
+      pricing: {
+        retail: retailPrice,
+        institution: institutionPrice,
+      },
+      stockTrays: Math.max(0, Number(primaryStock)),
+      deliveryAreas: MOMBASA_DELIVERY_AREAS,
+      business: {
+        name: 'Lymbo Ventures General Supplies',
+        city: 'Mombasa, Kenya',
+        whatsappNumber: '254727811266',
+        whatsappDisplay: '0727 811 266',
+        phoneDisplay: '+254 727 811 266',
+        email: 'lymboventures0@gmail.com',
+        mpesaPaybill: '625625',
+        mpesaAccountName: 'Lymbo Ventures Ltd',
+        hours: 'Mon-Sat: 7:00 AM - 6:30 PM | Sun: 8:00 AM - 2:00 PM',
+      },
     });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message || 'Error dispatching SMS' });
+  } catch (err) {
+    handleSqliteError(res, err);
   }
 });
 
-// ==========================================================================
-// IMMUTABLE AUDIT LOGS & CLIENT INFO (Section 4 - Admin Only)
-// ==========================================================================
-app.get('/api/admin/audit-logs', requireAdminAuth, (_req, res) => {
-  const db = loadDatabase();
-  res.json({ success: true, logs: db.auditLogs });
-});
-
-app.get('/api/admin/client-info', (req, res) => {
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || req.socket.remoteAddress || '127.0.0.1';
-  res.json({
-    ip: clientIp,
-    userAgent: req.headers['user-agent'] || 'Browser',
-    timestamp: new Date().toISOString()
-  });
-});
-
-// ==========================================================================
-// DYNAMIC STORE CONFIGURATION (Admin Configurable)
-// ==========================================================================
-app.get('/api/config', (_req, res) => {
-  const config = getStoreConfig();
-  res.json({ success: true, config });
-});
-
-app.post('/api/admin/config', requireAdminAuth, (req, res) => {
-  const user = (req as any).user;
-  const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || '127.0.0.1';
-  const updated = updateStoreConfig(req.body, user.id, user.email, clientIp);
-  broadcastSyncEvent('config_updated', updated);
-
-  res.json({ success: true, config: updated, message: 'Store configuration updated successfully.' });
-});
-
-// ==========================================================================
-// AI CUSTOMER CHATBOT (Lymbo Smart Assistant)
-// ==========================================================================
-const chatLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 20,
-  message: { success: false, error: 'Too many chat requests. Please wait a moment.' },
-  validate: { xForwardedForHeader: false }
-});
-
-app.post('/api/chat', chatLimiter, async (req, res) => {
-  const { message, history } = req.body;
-  if (!message || typeof message !== 'string') {
-    return res.status(400).json({ success: false, error: 'Message text is required.' });
-  }
-
-  const config = getStoreConfig();
-  const db = loadDatabase();
-  const stock = getInventoryStatus();
-
-  const systemPrompt = `You are "Lymbo Assistant", the helpful, polite, and knowledgeable virtual assistant for Lymbo Ventures — Mombasa's trusted supplier of farm-fresh Grade A eggs.
-Store Information & Facts:
-- Product: Farm-fresh Grade A table eggs, 30 eggs per tray.
-- Current Price: KES ${config.eggPricePerTray} per tray.
-- Current Live Stock Available: ${stock.currentStock} trays.
-- Delivery Areas in Mombasa & Coastal Region:
-  * Mombasa Island & Tudor: KES 50
-  * Nyali & Kisauni: KES 100
-  * Bamburi & Kiembeni: KES 150
-  * Changamwe & Likoni: KES 150
-  * Mtwapa: KES 200
-- Same-Day Delivery: Available for orders placed before 3:00 PM. Morning delivery slot (8:00 AM - 12:00 PM) and Afternoon slot (1:00 PM - 5:30 PM).
-- Lipa na M-Pesa: Paybill ${config.mpesaPaybill}, Account Number 20159160 (${config.mpesaAccountName}).
-- Phone & WhatsApp Support: ${config.businessPhone} or 0727 811 266.
-- Operating Hours: ${config.businessHours}.
-- Location / Hub: Mombasa Central Hub (serving Island, North Coast, and South Coast).
-- Tone: Welcoming, courteous (use Kenyan warmth: "Karibu", "Habari"), concise, and accurate. If asked to place an order, guide them to click the "Order Fresh Eggs" button on the website.
-Answer clearly in 2 to 4 sentences. If they need urgent delivery confirmation, encourage them to call or WhatsApp 0727 811 266.`;
-
+app.get('/api/public/orders', (req, res) => {
   try {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (apiKey) {
-      const ai = new GoogleGenAI();
-      const chatContents: any[] = [
-        { role: 'user', parts: [{ text: systemPrompt }] },
-        { role: 'model', parts: [{ text: 'Karibu! I am the Lymbo Assistant. How may I help you with farm-fresh eggs today?' }] }
-      ];
+    const phone = String(req.query.phone || '').replace(/[^0-9]/g, '');
+    const ref = String(req.query.ref || '').trim().toUpperCase();
 
-      if (Array.isArray(history)) {
-        for (const h of history.slice(-6)) {
-          if (h.role && h.text) {
-            chatContents.push({
-              role: h.role === 'user' ? 'user' : 'model',
-              parts: [{ text: String(h.text).slice(0, 500) }]
-            });
-          }
-        }
-      }
-
-      chatContents.push({
-        role: 'user',
-        parts: [{ text: message.slice(0, 1000) }]
-      });
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: chatContents,
-      });
-
-      const reply = response.text || 'Karibu Lymbo Ventures! Fresh Grade A eggs are available at KES 500 per tray. Call 0727 811 266 for instant delivery.';
-      return res.json({ success: true, reply, source: 'gemini' });
+    if (!phone && !ref) {
+      res.status(400).json({ error: 'Provide phone or ref query parameter to look up orders' });
+      return;
     }
-  } catch (err: any) {
-    console.warn('Gemini chat failed, using intelligent rule-based response:', err.message);
-  }
 
-  // Intelligent fallback responder
-  const lower = message.toLowerCase();
-  let fallbackReply = `Karibu Lymbo Ventures! Our farm-fresh Grade A eggs are KES ${config.eggPricePerTray} per tray of 30. We deliver across Mombasa (Nyali, Bamburi, Island, Mtwapa, Likoni). For orders or questions, call/WhatsApp us at 0727 811 266!`;
+    let sql = `
+      SELECT o.id, o.order_number, o.order_date, o.status, o.source,
+             c.name AS customer_name, c.phone AS customer_phone, c.area, c.address, c.type AS customer_type,
+             COALESCE((SELECT SUM(quantity) FROM order_items WHERE order_id = o.id), 0) AS trays,
+             COALESCE((SELECT SUM(quantity * unit_price) FROM order_items WHERE order_id = o.id), 0) AS total,
+             COALESCE((SELECT SUM(amount) FROM payments WHERE order_id = o.id), 0) AS paid,
+             (SELECT tracking_number FROM shipments WHERE order_id = o.id ORDER BY id DESC LIMIT 1) AS tracking_number,
+             (SELECT status FROM shipments WHERE order_id = o.id ORDER BY id DESC LIMIT 1) AS shipment_status,
+             (SELECT invoice_number FROM invoices WHERE order_id = o.id ORDER BY id DESC LIMIT 1) AS invoice_number
+      FROM orders o
+      JOIN customers c ON c.id = o.customer_id
+    `;
 
-  if (lower.includes('price') || lower.includes('cost') || lower.includes('bei') || lower.includes('tray')) {
-    fallbackReply = `Our farm-fresh Grade A eggs are KES ${config.eggPricePerTray} per tray (30 eggs). We also offer wholesale discounts for bulk orders of 20+ trays. Call or WhatsApp 0727 811 266 for bulk pricing.`;
-  } else if (lower.includes('deliver') || lower.includes('nyali') || lower.includes('bamburi') || lower.includes('mtwapa') || lower.includes('island') || lower.includes('likoni')) {
-    fallbackReply = `We deliver across Mombasa! Delivery fees: Island/Tudor KES 50, Nyali/Kisauni KES 100, Bamburi/Kiembeni KES 150, Likoni/Changamwe KES 150, Mtwapa KES 200. Orders before 3 PM get same-day delivery!`;
-  } else if (lower.includes('pay') || lower.includes('mpesa') || lower.includes('lipa') || lower.includes('paybill')) {
-    fallbackReply = `You can pay via Lipa na M-Pesa Paybill ${config.mpesaPaybill}, Account number 20159160 (${config.mpesaAccountName}). We also accept Cash on Delivery for verified clients!`;
-  } else if (lower.includes('track') || lower.includes('order')) {
-    fallbackReply = `To track your order, enter your Order ID or phone number in our Order Tracker section on this page, or call our dispatch desk at 0727 811 266.`;
-  } else if (lower.includes('stock') || lower.includes('available')) {
-    fallbackReply = `We currently have ${stock.currentStock} fresh trays ready for immediate dispatch from our Mombasa hub. All eggs are inspected daily for Grade A freshness.`;
-  }
-
-  return res.json({ success: true, reply: fallbackReply, source: 'fallback' });
-});
-
-// ==========================================================================
-// AI DEMAND INSIGHTS (Admin / Manager)
-// ==========================================================================
-app.get('/api/admin/ai-insights', requireManagerOrAdminAuth, async (_req, res) => {
-  const db = loadDatabase();
-  const stock = getInventoryStatus();
-  const config = getStoreConfig();
-
-  const totalOrders = db.orders.length;
-  const pendingOrders = db.orders.filter(o => o.orderStatus === 'pending' || o.orderStatus === 'processing');
-  const deliveredOrders = db.orders.filter(o => o.orderStatus === 'delivered');
-  const totalTraysOrdered = db.orders.reduce((sum, o) => sum + (o.eggTrays || 0), 0);
-  const totalRevenue = db.orders.reduce((sum, o) => sum + (o.grandTotal || 0), 0);
-
-  // Group by area
-  const areaCounts: Record<string, number> = {};
-  db.orders.forEach(o => {
-    areaCounts[o.deliveryArea] = (areaCounts[o.deliveryArea] || 0) + (o.eggTrays || 0);
-  });
-
-  const prompt = `You are the Lead Supply Chain & Revenue AI Analyst for Lymbo Ventures egg distribution in Mombasa, Kenya.
-Current Metrics:
-- Current Available Stock: ${stock.currentStock} trays
-- Total Orders: ${totalOrders} (Pending/Processing: ${pendingOrders.length}, Delivered: ${deliveredOrders.length})
-- Total Trays Sold: ${totalTraysOrdered} trays
-- Gross Sales: KES ${totalRevenue.toLocaleString()}
-- Sales by Area: ${JSON.stringify(areaCounts)}
-- Tray Base Price: KES ${config.eggPricePerTray}
-
-Provide a concise, high-impact Executive Intelligence Briefing in markdown with 3 clear sections:
-1. **Inventory & Restock Recommendation** (exact tray replenishment number and urgency).
-2. **Top Delivery Corridors & Demand Pattern** (key Mombasa zones like Nyali, Bamburi, Island).
-3. **Cash Flow & Pricing Strategy** (profit margin advice and M-Pesa collection efficiency).
-Keep it professional, actionable, and under 250 words.`;
-
-  try {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (apiKey) {
-      const ai = new GoogleGenAI();
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: prompt
-      });
-      const insightText = response.text || '';
-      return res.json({
-        success: true,
-        source: 'gemini',
-        insights: insightText,
-        metrics: {
-          currentStock: stock.currentStock,
-          totalOrders,
-          pendingOrders: pendingOrders.length,
-          totalTraysOrdered,
-          totalRevenue,
-          topAreas: Object.entries(areaCounts).sort((a, b) => b[1] - a[1]).slice(0, 4)
-        }
-      });
+    const params: any[] = [];
+    if (ref) {
+      sql += ' WHERE UPPER(o.order_number) = ?';
+      params.push(ref);
+    } else {
+      const tail = phone.length >= 9 ? phone.slice(-9) : phone;
+      sql += " WHERE REPLACE(REPLACE(COALESCE(c.phone,''), '+', ''), ' ', '') LIKE ?";
+      params.push(`%${tail}%`);
     }
-  } catch (err: any) {
-    console.warn('Gemini demand insights error:', err.message);
-  }
 
-  // Heuristic rule-based supply chain briefing
-  const topCorridor = Object.entries(areaCounts).sort((a, b) => b[1] - a[1])[0]?.[0] || 'Nyali & Bamburi';
-  const restockQty = stock.currentStock < 100 ? 300 : 150;
-  const urgency = stock.currentStock < 60 ? 'HIGH (Urgent Inward Batch Needed within 24h)' : 'OPTIMAL (Stable 3-day buffer)';
-
-  const fallbackInsights = `### 1. Inventory & Restock Recommendation
-- **Current Reserve:** ${stock.currentStock} trays in Mombasa depot.
-- **Urgency Level:** ${urgency}.
-- **Recommended Inward:** Order **${restockQty} trays** from layer farm suppliers to maintain delivery commitments and prevent stockouts.
-
-### 2. High-Demand Mombasa Corridors
-- **Primary Corridor:** **${topCorridor}** leads retail and restaurant demand.
-- **Logistics Tip:** Cluster morning delivery van runs between Nyali and Bamburi to minimize fuel burn while ensuring delivery before 11:00 AM.
-
-### 3. Cash Flow & M-Pesa Settlement
-- **Total Revenue Recorded:** KES ${totalRevenue.toLocaleString()}.
-- **Action:** Ensure all Lipa na M-Pesa receipts (Paybill 625625 Acc 20159160) are verified in the Accounts Officer portal before dispatch release.`;
-
-  return res.json({
-    success: true,
-    source: 'heuristic',
-    insights: fallbackInsights,
-    metrics: {
-      currentStock: stock.currentStock,
-      totalOrders,
-      pendingOrders: pendingOrders.length,
-      totalTraysOrdered,
-      totalRevenue,
-      topAreas: Object.entries(areaCounts).sort((a, b) => b[1] - a[1]).slice(0, 4)
-    }
-  });
-});
-
-// ==========================================================================
-// ROLE-SPECIFIC APPLICATION ENDPOINTS (Least Privilege per Section 4)
-// ==========================================================================
-
-// Dispatch Officer & Manager: Delivery Manifest
-app.get('/api/dispatch/manifest', requireRole('dispatch_officer', 'manager', 'admin'), (_req, res) => {
-  const db = loadDatabase();
-  const activeDeliveries = db.orders
-    .filter(o => o.orderStatus === 'approved' || o.orderStatus === 'processing' || o.orderStatus === 'shipped')
-    .map(o => ({
-      id: o.id,
-      deliveryNoteNumber: o.deliveryNoteNumber,
-      customerName: o.customerName,
-      customerPhone: o.customerPhone,
-      deliveryArea: o.deliveryArea,
-      deliveryAddress: o.deliveryAddress,
-      deliveryDate: o.deliveryDate,
-      deliveryTimeSlot: o.deliveryTimeSlot,
-      eggTrays: o.eggTrays,
-      orderStatus: o.orderStatus,
-      paymentStatus: o.paymentStatus,
-      notes: o.notes
+    sql += ' ORDER BY o.id DESC LIMIT 50';
+    const list = queryAll<Record<string, any>>(sql, ...params).map((r) => ({
+      ...r,
+      balance: Number(r.total) - Number(r.paid),
     }));
 
-  res.json({ success: true, deliveries: activeDeliveries });
+    res.json({ orders: list });
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
 });
 
-// Accounts Officer & Admin: M-Pesa Reconciliation
-app.get('/api/accounts/reconciliation', requireRole('accounts_officer', 'admin'), (_req, res) => {
-  const db = loadDatabase();
-  const orders = db.orders.map(o => ({
-    id: o.id,
-    invoiceNumber: o.invoiceNumber,
-    customerName: o.customerName,
-    eggTrays: o.eggTrays,
-    grandTotal: o.grandTotal,
-    paymentMethod: o.paymentMethod,
-    paymentStatus: o.paymentStatus,
-    mpesaTransactionCode: o.mpesaTransactionCode,
-    orderStatus: o.orderStatus,
-    createdAt: o.createdAt
-  }));
-
-  const totalCollected = db.orders
-    .filter(o => o.paymentStatus === 'paid')
-    .reduce((sum, o) => sum + o.grandTotal, 0);
-
-  const pendingCollection = db.orders
-    .filter(o => o.paymentStatus !== 'paid')
-    .reduce((sum, o) => sum + o.grandTotal, 0);
-
-  res.json({
-    success: true,
-    totalCollected,
-    pendingCollection,
-    orders
-  });
-});
-
-// Customer Support, Manager & Admin: Customer Tickets & Inquiries
-app.get('/api/support/tickets', requireRole('customer_support', 'manager', 'admin'), (_req, res) => {
-  const db = loadDatabase();
-  const summary = db.orders.slice(0, 30).map(o => ({
-    id: o.id,
-    invoiceNumber: o.invoiceNumber,
-    deliveryNoteNumber: o.deliveryNoteNumber,
-    customerName: o.customerName,
-    customerPhone: o.customerPhone,
-    deliveryArea: o.deliveryArea,
-    eggTrays: o.eggTrays,
-    orderStatus: o.orderStatus,
-    paymentStatus: o.paymentStatus,
-    createdAt: o.createdAt
-  }));
-
-  res.json({
-    success: true,
-    tickets: summary,
-    helplinePhone: '0727811266',
-    altPhone: '0704967655'
-  });
-});
-
-// Sales Officer, Manager & Admin: Sales Overview
-app.get('/api/sales/overview', requireRole('sales_officer', 'manager', 'admin'), (req, res) => {
-  const user = (req as any).user;
-  const db = loadDatabase();
-  
-  const totalTrays = db.orders.reduce((sum, o) => sum + (o.eggTrays || 0), 0);
-  const totalSales = db.orders.reduce((sum, o) => sum + (o.grandTotal || 0), 0);
-  const recentOrders = getOrdersProjectedForRole(user.role, db.orders.slice(0, 20));
-
-  res.json({
-    success: true,
-    totalOrders: db.orders.length,
-    totalTrays,
-    totalSales,
-    recentOrders
-  });
-});
-
-// ==========================================================================
-// Vite Dev Server / Static File Serving
-// ==========================================================================
-async function startServer() {
+app.post('/api/public/orders', (req, res) => {
   try {
-    // Load persistent database on startup
-    loadDatabase();
+    const {
+      customer_name,
+      customer_phone,
+      customer_type = 'retail',
+      area = 'Nyali',
+      address = '',
+      quantity,
+      payment_method = 'mpesa',
+      notes = '',
+    } = req.body || {};
 
-    if (process.env.NODE_ENV !== 'production') {
-      const { createServer: createViteServer } = await import('vite');
-      const vite = await createViteServer({
-        server: { middlewareMode: true, hmr: false, watch: null },
-        appType: 'spa'
-      });
-      app.use(vite.middlewares);
-    } else {
-      app.use(express.static(path.resolve(__dirname, 'dist')));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
-      });
+    const cleanName = String(customer_name || '').trim();
+    const cleanPhone = String(customer_phone || '').trim();
+    const qty = Number(quantity);
+    const cType = customer_type === 'institution' ? 'institution' : 'retail';
+
+    if (!cleanName || !cleanPhone) {
+      res.status(400).json({ error: 'Customer name and phone number are required' });
+      return;
+    }
+    if (!Number.isInteger(qty) || qty <= 0 || qty > 2000) {
+      res.status(400).json({ error: 'Quantity must be a whole number of trays between 1 and 2000' });
+      return;
     }
 
-    const server = app.listen(PORT, HOST, () => {
-      console.log(`Lymbo Ventures server listening on http://${HOST}:${PORT}`);
-    });
+    const unitPrice = currentPrice(1, cType) ?? (cType === 'institution' ? 650 : 500);
+    const areaMeta = MOMBASA_DELIVERY_AREAS.find((a) => a.area.toLowerCase() === String(area).toLowerCase());
+    const areaName = areaMeta ? areaMeta.area : String(area || 'Nyali');
 
-    server.on('error', (err: any) => {
-      console.error('Lymbo Ventures server error:', err);
-    });
+    const db = getDb();
+    db.exec('BEGIN');
+    try {
+      const digits = cleanPhone.replace(/[^0-9]/g, '');
+      const tail = digits.length >= 9 ? digits.slice(-9) : digits;
+      let existingCust = tail
+        ? queryOne<{ id: number }>(
+            "SELECT id FROM customers WHERE REPLACE(REPLACE(COALESCE(phone,''), '+', ''), ' ', '') LIKE ? LIMIT 1",
+            `%${tail}%`
+          )
+        : null;
 
-    const shutdown = (signal: string) => {
-      console.log(`Received ${signal}, shutting down gracefully...`);
-      server.close(() => {
-        console.log('HTTP server closed.');
-        process.exit(0);
+      let customerId: number;
+      if (existingCust) {
+        customerId = existingCust.id;
+        execRun(
+          'UPDATE customers SET name = ?, area = ?, address = ?, type = ? WHERE id = ?',
+          cleanName,
+          areaName,
+          String(address || '').trim() || areaName,
+          cType,
+          customerId
+        );
+      } else {
+        const cRes = execRun(
+          'INSERT INTO customers (name, type, phone, area, address) VALUES (?, ?, ?, ?, ?)',
+          cleanName,
+          cType,
+          cleanPhone,
+          areaName,
+          String(address || '').trim() || areaName
+        );
+        customerId = cRes.lastInsertRowid;
+      }
+
+      const year = new Date().getUTCFullYear();
+      const orderNumber = nextNumber('orders', 'order_number', `SO-${year}-`, 3);
+      const oRes = execRun(
+        `INSERT INTO orders (order_number, customer_id, order_date, status, source)
+         VALUES (?, ?, date('now'), 'pending', 'web')`,
+        orderNumber,
+        customerId
+      );
+      const orderId = oRes.lastInsertRowid;
+
+      execRun(
+        'INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (?, 1, ?, ?)',
+        orderId,
+        qty,
+        unitPrice
+      );
+
+      const orderTotal = qty * unitPrice;
+      const trackingNumber = nextNumber('shipments', 'tracking_number', 'LV-TRK-', 4);
+      execRun(
+        `INSERT INTO shipments (tracking_number, order_id, destination, carrier, status, eta)
+         VALUES (?, ?, ?, 'Lymbo Fleet', 'Pending Dispatch', ?)`,
+        trackingNumber,
+        orderId,
+        `${areaName}${address ? ' - ' + String(address).trim() : ''}`,
+        areaMeta?.etaHours || 'Same day'
+      );
+
+      const invoiceNumber = nextNumber('invoices', 'invoice_number', `INV-${year}-`, 4);
+      execRun(
+        `INSERT INTO invoices (invoice_number, customer_id, order_id, total, status, issue_date, due_date, items_summary)
+         VALUES (?, ?, ?, ?, 'Pending', date('now'), date('now', '+14 days'), ?)`,
+        invoiceNumber,
+        customerId,
+        orderId,
+        orderTotal,
+        `${qty} x Eggs (tray of 30) [${payment_method}${notes ? ' | ' + String(notes).slice(0, 80) : ''}]`
+      );
+
+      const meta = getClientMeta(req);
+      audit(
+        'PUBLIC_ORDER_PLACED',
+        orderId,
+        orderNumber,
+        'orders',
+        { customer: cleanName, area: areaName, trays: qty, total: orderTotal, payment_method },
+        { id: null, name: cleanName, role: 'customer', ip: meta.ip, ua: meta.ua }
+      );
+
+      db.exec('COMMIT');
+
+      const detail = orderDetail(orderId);
+      res.status(201).json({
+        order: detail,
+        deliveryFeeEstimate: areaMeta?.fee ?? 100,
+        tracking_number: trackingNumber,
+        invoice_number: invoiceNumber,
       });
+    } catch (innerErr) {
+      db.exec('ROLLBACK');
+      throw innerErr;
+    }
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.post('/api/public/tickets', (req, res) => {
+  try {
+    const { customer_name, subject, priority = 'Medium' } = req.body || {};
+    const name = String(customer_name || '').trim();
+    const subj = String(subject || '').trim();
+    if (!name || !subj) {
+      res.status(400).json({ error: 'Name and inquiry subject are required' });
+      return;
+    }
+    const prio = ['High', 'Medium', 'Low'].includes(priority) ? priority : 'Medium';
+    const ticketNo = nextNumber('support_tickets', 'ticket_number', 'SUP-', 4);
+    const tRes = execRun(
+      'INSERT INTO support_tickets (ticket_number, customer_name, subject, priority, status) VALUES (?, ?, ?, ?, ?)',
+      ticketNo,
+      name,
+      subj,
+      prio,
+      'Open'
+    );
+    const created = queryOne('SELECT * FROM support_tickets WHERE id = ?', tRes.lastInsertRowid);
+    res.status(201).json(created);
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+// ============================================================================
+// AUTHENTICATION & STAFF REGISTRATION / VERIFICATION
+// ============================================================================
+app.post('/api/staff/register', (req, res) => {
+  try {
+    const { full_name, email, password, requested_position = 'sales_officer', department } = req.body || {};
+    const cleanName = String(full_name || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const position = String(requested_position || 'sales_officer').trim();
+
+    if (!cleanName || !EMAIL_RE.test(cleanEmail)) {
+      res.status(400).json({ error: 'full_name and a valid email are required' });
+      return;
+    }
+    const pwErr = passwordProblem(password);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+    const allowedPositions = VALID_ROLES.filter((r) => r !== 'admin');
+    if (!allowedPositions.includes(position as any)) {
+      res.status(400).json({ error: `requested_position must be one of: ${allowedPositions.join(', ')}` });
+      return;
+    }
+    if (queryOne('SELECT id FROM staff WHERE email = ?', cleanEmail)) {
+      res.status(409).json({ error: 'An account with this email already exists' });
+      return;
+    }
+
+    const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
+    const dept = String(department || '').trim() || DEPARTMENT_FOR_ROLE[position] || 'Operations';
+    const meta = getClientMeta(req);
+
+    const insertRes = execRun(
+      `INSERT INTO staff (full_name, email, password_hash, role, requested_position, department, status, verification_code, verification_expires_at)
+       VALUES (?, ?, ?, 'unassigned', ?, ?, 'pending_verification', ?, ?)`,
+      cleanName,
+      cleanEmail,
+      hashPassword(password),
+      position,
+      dept,
+      code,
+      nowStr(0, 1)
+    );
+
+    sendOutboxEmail(
+      cleanEmail,
+      'Verify your Lymbo Ventures staff account',
+      'verification_code',
+      `Hello ${cleanName}, your 6-digit verification code is ${code}. It expires in 24 hours.`
+    );
+
+    audit(
+      'STAFF_REGISTERED',
+      insertRes.lastInsertRowid,
+      cleanName,
+      'staff',
+      { requested_position: position, email: cleanEmail },
+      { id: insertRes.lastInsertRowid, name: cleanName, role: 'unassigned', ip: meta.ip, ua: meta.ua }
+    );
+
+    const responseBody: Record<string, unknown> = {
+      message: 'Registered. Verify your email with the 6-digit code, then await administrator approval.',
+      email: cleanEmail,
+      status: 'pending_verification',
+    };
+    if (!process.env.SMTP_HOST) {
+      responseBody.simulatedOutboxCode = code;
+    }
+
+    res.status(201).json(responseBody);
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.post('/api/staff/verify', (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const code = String(req.body?.code || '').trim();
+    const u = queryOne<StaffRow>('SELECT * FROM staff WHERE email = ?', email);
+
+    let codeMatch = false;
+    if (u && u.verification_code && code.length === u.verification_code.length) {
+      codeMatch = crypto.timingSafeEqual(Buffer.from(code), Buffer.from(u.verification_code));
+    }
+
+    if (
+      !u ||
+      u.status !== 'pending_verification' ||
+      !codeMatch ||
+      (u.verification_expires_at || '') < nowStr()
+    ) {
+      res.status(400).json({ error: 'Invalid or expired 6-digit verification code' });
+      return;
+    }
+
+    // Strict Rule: Email verification updates status ONLY to 'pending_approval',
+    // keeps role as 'unassigned', and NEVER issues a session token or cookie.
+    execRun(
+      `UPDATE staff
+       SET status = 'pending_approval',
+           role = 'unassigned',
+           verified_at = ?,
+           verification_code = NULL,
+           verification_expires_at = NULL
+       WHERE id = ?`,
+      nowStr(),
+      u.id
+    );
+
+    const meta = getClientMeta(req);
+    audit(
+      'EMAIL_VERIFIED',
+      u.id,
+      u.full_name,
+      'staff',
+      { new_status: 'pending_approval' },
+      { id: u.id, name: u.full_name, role: 'unassigned', ip: meta.ip, ua: meta.ua }
+    );
+
+    res.status(200).json({
+      message: 'Email verified. Your account is now awaiting administrator review and role assignment.',
+      status: 'pending_approval',
+      email: u.email,
+    });
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.post('/api/auth/login', (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const meta = getClientMeta(req);
+
+    const u = queryOne<StaffRow>('SELECT * FROM staff WHERE email = ?', email);
+    if (!u) {
+      verifyPassword(password, DUMMY_HASH);
+      audit(
+        'AUTH_LOGIN_BLOCKED',
+        null,
+        email || 'unknown',
+        'auth',
+        { reason: 'unknown email' },
+        { id: null, name: 'anonymous', role: 'anonymous', ip: meta.ip, ua: meta.ua }
+      );
+      res.status(401).json({ error: 'Invalid email or password' });
+      return;
+    }
+
+    const actor: ActorContext = {
+      id: u.id,
+      name: u.full_name,
+      email: u.email,
+      role: u.role,
+      isSuperAdmin: isSuperAdminEmail(u.email) && u.role === 'admin',
+      ip: meta.ip,
+      ua: meta.ua,
     };
 
-    process.on('SIGTERM', () => shutdown('SIGTERM'));
-    process.on('SIGINT', () => shutdown('SIGINT'));
-  } catch (error) {
-    console.error('Fatal error during startServer:', error);
-    process.exit(1);
+    if (u.locked_until && u.locked_until > nowStr()) {
+      audit('AUTH_LOGIN_BLOCKED', u.id, u.full_name, 'auth', { reason: 'account locked' }, actor);
+      res.status(429).json({ error: 'Too many failed login attempts. Try again in 15 minutes.' });
+      return;
+    }
+
+    if (!verifyPassword(password, u.password_hash || '')) {
+      const failed = (u.failed_logins || 0) + 1;
+      const locked = failed >= MAX_FAILED_LOGINS ? nowStr(LOCK_MINUTES) : null;
+      execRun(
+        'UPDATE staff SET failed_logins = ?, locked_until = ? WHERE id = ?',
+        locked ? 0 : failed,
+        locked,
+        u.id
+      );
+      audit(
+        'AUTH_LOGIN_BLOCKED',
+        u.id,
+        u.full_name,
+        'auth',
+        { reason: 'wrong password', locked: Boolean(locked) },
+        actor
+      );
+      res.status(401).json({ error: 'Invalid email or password' });
+      return;
+    }
+
+    // Strict Rule: NO auto-activation. Reject any non-active account with 403 Forbidden.
+    if (u.status !== 'active') {
+      audit('AUTH_LOGIN_BLOCKED', u.id, u.full_name, 'auth', { reason: u.status }, actor);
+      const messages: Record<string, string> = {
+        pending_verification: 'Verify your email address with your 6-digit code first.',
+        pending_approval: 'Your account is awaiting administrator approval.',
+        rejected: u.rejection_reason
+          ? `Your registration was not approved: ${u.rejection_reason}`
+          : 'Your registration was not approved.',
+        suspended: 'Your account has been suspended by an administrator.',
+      };
+      res.status(403).json({
+        error: messages[u.status] || 'Account is not active.',
+        status: u.status,
+      });
+      return;
+    }
+
+    const token = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = sha256Hex(token);
+    execRun(
+      'INSERT INTO sessions (token_hash, staff_id, expires_at) VALUES (?, ?, ?)',
+      tokenHash,
+      u.id,
+      nowStr(SESSION_MINUTES)
+    );
+    execRun(
+      'UPDATE staff SET failed_logins = 0, locked_until = NULL, last_login_at = ? WHERE id = ?',
+      nowStr(),
+      u.id
+    );
+    audit('AUTH_LOGIN_SUCCESS', u.id, u.full_name, 'auth', null, actor);
+
+    setSessionCookie(res, token);
+    const pub = staffPublic(u.id)!;
+    res.json({
+      token,
+      expires_in_minutes: SESSION_MINUTES,
+      user: buildFrontendUserPayload(pub),
+    });
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.post('/api/auth/logout', (req: AuthedRequest, res) => {
+  try {
+    const actor = resolveActor(req);
+    if (actor?.tokenHash) {
+      execRun('DELETE FROM sessions WHERE token_hash = ?', actor.tokenHash);
+      audit('AUTH_LOGOUT', actor.id, actor.name, 'auth', null, actor);
+    }
+    clearSessionCookie(res);
+    res.json({ message: 'Logged out' });
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+  try {
+    const actor = req.actor!;
+    if (actor.id === null) {
+      res.json(
+        buildFrontendUserPayload({
+          id: null,
+          full_name: actor.name,
+          role: actor.role,
+          status: 'active',
+        })
+      );
+      return;
+    }
+    const pub = staffPublic(actor.id);
+    if (!pub) {
+      res.status(401).json({ error: 'Account no longer exists' });
+      return;
+    }
+    res.json(buildFrontendUserPayload(pub));
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/admin/me', (req, res) => {
+  try {
+    const actor = resolveActor(req);
+    if (!actor) {
+      res.status(401).json({ authenticated: false, user: null });
+      return;
+    }
+    if (actor.id === null) {
+      res.json({
+        authenticated: true,
+        user: buildFrontendUserPayload({
+          id: null,
+          full_name: actor.name,
+          role: actor.role,
+          status: 'active',
+        }),
+      });
+      return;
+    }
+    const pub = staffPublic(actor.id);
+    if (!pub) {
+      res.status(401).json({ authenticated: false, user: null });
+      return;
+    }
+    res.json({
+      authenticated: true,
+      user: buildFrontendUserPayload(pub),
+    });
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.post('/api/auth/change-password', requireAuth, (req: AuthedRequest, res) => {
+  try {
+    const actor = req.actor!;
+    if (actor.id === null) {
+      res.status(400).json({ error: 'Not available for API key authentication' });
+      return;
+    }
+    const { old_password, new_password } = req.body || {};
+    const u = queryOne<{ password_hash: string }>('SELECT password_hash FROM staff WHERE id = ?', actor.id);
+    if (!u || !verifyPassword(String(old_password || ''), u.password_hash)) {
+      res.status(400).json({ error: 'Current password is incorrect' });
+      return;
+    }
+    const pwErr = passwordProblem(new_password);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+    execRun('UPDATE staff SET password_hash = ? WHERE id = ?', hashPassword(new_password), actor.id);
+    if (actor.tokenHash) {
+      execRun('DELETE FROM sessions WHERE staff_id = ? AND token_hash != ?', actor.id, actor.tokenHash);
+    }
+    audit('PASSWORD_RESET_COMPLETED', actor.id, actor.name, 'staff', { by: 'self' }, actor);
+    res.json({ message: 'Password updated successfully' });
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+// ============================================================================
+// STAFF MANAGEMENT & APPROVAL GOVERNANCE
+// ============================================================================
+app.get('/api/staff', requirePerm('staff:read'), (req, res) => {
+  try {
+    const where: string[] = [];
+    const params: any[] = [];
+    for (const k of ['status', 'role', 'department']) {
+      if (typeof req.query[k] === 'string' && req.query[k]) {
+        where.push(`${k} = ?`);
+        params.push(req.query[k]);
+      }
+    }
+    const sql = `SELECT ${STAFF_PUBLIC_COLS} FROM staff ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC`;
+    res.json(queryAll(sql, ...params));
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.post('/api/staff', requirePerm('staff:edit'), (req: AuthedRequest, res) => {
+  try {
+    const { full_name, email, password, role, department } = req.body || {};
+    const cleanName = String(full_name || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    if (!cleanName || !EMAIL_RE.test(cleanEmail) || !VALID_ROLES.includes(role)) {
+      res.status(400).json({ error: 'full_name, valid email, and valid role are required' });
+      return;
+    }
+    const pwErr = passwordProblem(password);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+    if (role === 'admin' && !isSuperAdminEmail(cleanEmail)) {
+      audit('SUPER_ADMIN_RIGHTS_REQUIRED', null, cleanEmail, 'staff', { attemptedRole: 'admin' }, req.actor);
+      res.status(403).json({ error: `The super-admin role is reserved exclusively for ${SUPER_ADMIN_EMAIL}` });
+      return;
+    }
+    if (role === 'admin' && !isSuperAdminActor(req.actor)) {
+      res.status(403).json({ error: `Only the Super-Admin (${SUPER_ADMIN_EMAIL}) can manage admin access` });
+      return;
+    }
+    if (queryOne('SELECT id FROM staff WHERE email = ?', cleanEmail)) {
+      res.status(409).json({ error: 'An account with this email already exists' });
+      return;
+    }
+    const stamp = nowStr();
+    const dept = String(department || '').trim() || DEPARTMENT_FOR_ROLE[role];
+    const r = execRun(
+      `INSERT INTO staff (full_name, email, password_hash, role, requested_position, department, status, verified_at, approved_at, approved_by)
+       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+      cleanName,
+      cleanEmail,
+      hashPassword(password),
+      role,
+      role,
+      dept,
+      stamp,
+      stamp,
+      req.actor!.name
+    );
+    audit('STAFF_DIRECT_PROVISIONED', r.lastInsertRowid, cleanName, 'staff', { role, department: dept }, req.actor);
+    res.status(201).json(staffPublic(r.lastInsertRowid));
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/staff/:id', requirePerm('staff:read'), (req, res) => {
+  try {
+    const sid = Number(req.params.id);
+    const u = staffPublic(sid);
+    if (!u) {
+      res.status(404).json({ error: 'Staff member not found' });
+      return;
+    }
+    const overridesRows = queryAll<{ permission: string; allowed: number }>(
+      'SELECT permission, allowed FROM permission_overrides WHERE staff_id = ?',
+      sid
+    );
+    const overrides: Record<string, boolean> = {};
+    for (const r of overridesRows) {
+      overrides[r.permission] = Boolean(r.allowed);
+    }
+    res.json({
+      ...u,
+      permission_overrides: overrides,
+      permissions: effectivePermissions({ id: sid, role: u.role }),
+    });
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.put('/api/staff/:id', requirePerm('staff:edit'), (req: AuthedRequest, res) => {
+  try {
+    const sid = Number(req.params.id);
+    const u = queryOne<StaffRow>('SELECT * FROM staff WHERE id = ?', sid);
+    if (!u) {
+      res.status(404).json({ error: 'Staff member not found' });
+      return;
+    }
+    if (isSuperAdminEmail(u.email) && !isSuperAdminActor(req.actor)) {
+      audit('SUPER_ADMIN_PROTECTION_BLOCKED', sid, u.email, 'staff', { endpoint: 'PUT /api/staff/:id' }, req.actor);
+      res.status(403).json({ error: 'Cannot modify the protected Super-Admin account' });
+      return;
+    }
+    const changes: Record<string, unknown> = {};
+    for (const col of ['full_name', 'department', 'avatar_url'] as const) {
+      if (col in (req.body || {})) {
+        execRun(`UPDATE staff SET ${col} = ? WHERE id = ?`, req.body[col], sid);
+        changes[col] = req.body[col];
+      }
+    }
+    if ('permission_overrides' in (req.body || {})) {
+      const overrides = req.body.permission_overrides;
+      if (!overrides || typeof overrides !== 'object' || Object.keys(overrides).some((p) => !ALL_PERMISSIONS.includes(p))) {
+        res.status(400).json({ error: 'permission_overrides must map valid permissions to booleans' });
+        return;
+      }
+      if (isSuperAdminEmail(u.email)) {
+        res.status(403).json({ error: 'Super-Admin permissions cannot be overridden' });
+        return;
+      }
+      const superOnlyPerms = ['audit:read', 'audit:export', 'backup:manage', 'settings:manage'];
+      if (Object.entries(overrides).some(([perm, allowed]) => Boolean(allowed) && superOnlyPerms.includes(perm))) {
+        audit('SUPER_ADMIN_RIGHTS_REQUIRED', sid, u.email, 'staff', { attemptedOverrides: overrides }, req.actor);
+        res.status(403).json({ error: `Super-admin audit/backup/outbox permissions are reserved for ${SUPER_ADMIN_EMAIL}` });
+        return;
+      }
+      execRun('DELETE FROM permission_overrides WHERE staff_id = ?', sid);
+      for (const [perm, allowed] of Object.entries(overrides)) {
+        execRun(
+          'INSERT INTO permission_overrides (staff_id, permission, allowed) VALUES (?, ?, ?)',
+          sid,
+          perm,
+          allowed ? 1 : 0
+        );
+      }
+      changes.permission_overrides = overrides;
+    }
+    if (!Object.keys(changes).length) {
+      res.status(400).json({ error: 'Nothing to update' });
+      return;
+    }
+    audit('STAFF_PROFILE_EDITED', sid, u.full_name, 'staff', changes, req.actor);
+    res.json(staffPublic(sid));
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+function approveStaffHandler(req: AuthedRequest, res: Response): void {
+  try {
+    const sid = Number(req.params.id);
+    const u = queryOne<StaffRow>('SELECT * FROM staff WHERE id = ?', sid);
+    if (!u) {
+      res.status(404).json({ error: 'Staff member not found' });
+      return;
+    }
+    if (u.status !== 'pending_approval') {
+      res.status(400).json({ error: 'Only verified accounts in pending_approval status can be approved' });
+      return;
+    }
+    const role = String(req.body?.role || u.requested_position || '').trim();
+    if (!VALID_ROLES.includes(role as any)) {
+      res.status(400).json({ error: `role must be one of: ${VALID_ROLES.join(', ')}` });
+      return;
+    }
+    if (role === 'admin' && !isSuperAdminEmail(u.email)) {
+      audit('SUPER_ADMIN_RIGHTS_REQUIRED', sid, u.email, 'staff', { attemptedRole: 'admin' }, req.actor);
+      res.status(403).json({ error: `The super-admin role is reserved exclusively for ${SUPER_ADMIN_EMAIL}` });
+      return;
+    }
+    if (role === 'admin' && !isSuperAdminActor(req.actor)) {
+      res.status(403).json({ error: `Only the Super-Admin (${SUPER_ADMIN_EMAIL}) can grant admin role` });
+      return;
+    }
+    const dept = String(req.body?.department || '').trim() || u.department || DEPARTMENT_FOR_ROLE[role];
+    execRun(
+      `UPDATE staff SET status = 'active', role = ?, department = ?, approved_at = ?, approved_by = ? WHERE id = ?`,
+      role,
+      dept,
+      nowStr(),
+      req.actor!.name,
+      sid
+    );
+    sendOutboxEmail(
+      u.email,
+      'Your Lymbo Ventures staff account is approved',
+      'approval_confirmed',
+      `Hello ${u.full_name}, your staff account has been approved with role "${role}" (${dept}). You can now sign in.`
+    );
+    audit('STAFF_APPROVED', sid, u.full_name, 'staff', { assignedRole: role, department: dept }, req.actor);
+    res.json(staffPublic(sid));
+  } catch (err) {
+    handleSqliteError(res, err);
   }
 }
 
-startServer();
+function rejectStaffHandler(req: AuthedRequest, res: Response): void {
+  try {
+    const sid = Number(req.params.id);
+    const u = queryOne<StaffRow>('SELECT * FROM staff WHERE id = ?', sid);
+    if (!u) {
+      res.status(404).json({ error: 'Staff member not found' });
+      return;
+    }
+    if (isSuperAdminEmail(u.email)) {
+      audit('SUPER_ADMIN_PROTECTION_BLOCKED', sid, u.email, 'staff', { endpoint: 'reject' }, req.actor);
+      res.status(403).json({ error: 'The protected Super-Admin account cannot be rejected' });
+      return;
+    }
+    if (u.status !== 'pending_approval' && u.status !== 'pending_verification') {
+      res.status(400).json({ error: 'Only pending registrations can be rejected' });
+      return;
+    }
+    const reason = String(req.body?.reason || '').trim();
+    if (!reason) {
+      res.status(400).json({ error: 'A rejection reason is required' });
+      return;
+    }
+    execRun("UPDATE staff SET status = 'rejected', rejection_reason = ? WHERE id = ?", reason, sid);
+    sendOutboxEmail(
+      u.email,
+      'Your Lymbo Ventures staff application was not approved',
+      'application_rejected',
+      `Hello ${u.full_name}, your registration could not be approved. Reason: ${reason}`
+    );
+    audit('STAFF_REJECTED', sid, u.full_name, 'staff', { reason }, req.actor);
+    res.json(staffPublic(sid));
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+}
+
+app.post(['/api/staff/:id/approve', '/api/admin/staff/:id/approve'], requirePerm('staff:approve'), approveStaffHandler);
+app.post(['/api/staff/:id/reject', '/api/admin/staff/:id/reject'], requirePerm('staff:approve'), rejectStaffHandler);
+
+app.put('/api/staff/:id/role', requirePerm('staff:edit'), (req: AuthedRequest, res) => {
+  try {
+    const sid = Number(req.params.id);
+    const u = queryOne<StaffRow>('SELECT * FROM staff WHERE id = ?', sid);
+    if (!u) {
+      res.status(404).json({ error: 'Staff member not found' });
+      return;
+    }
+    if (u.id === req.actor!.id) {
+      res.status(403).json({ error: 'You cannot change your own role' });
+      return;
+    }
+    if (isSuperAdminEmail(u.email)) {
+      audit('SUPER_ADMIN_PROTECTION_BLOCKED', sid, u.email, 'staff', { endpoint: 'PUT /api/staff/:id/role' }, req.actor);
+      res.status(403).json({ error: 'The protected Super-Admin account role cannot be modified or demoted' });
+      return;
+    }
+    const role = String(req.body?.role || '');
+    if (!VALID_ROLES.includes(role as any)) {
+      res.status(400).json({ error: `role must be one of: ${VALID_ROLES.join(', ')}` });
+      return;
+    }
+    if (role === 'admin' || u.role === 'admin') {
+      audit('SUPER_ADMIN_RIGHTS_REQUIRED', sid, u.email, 'staff', { attemptedRole: role }, req.actor);
+      res.status(403).json({ error: `Super-admin rights are reserved exclusively for ${SUPER_ADMIN_EMAIL}` });
+      return;
+    }
+    const dept = DEPARTMENT_FOR_ROLE[role] || u.department;
+    execRun('UPDATE staff SET role = ?, department = ? WHERE id = ?', role, dept, sid);
+    audit('ROLE_UPDATED', sid, u.full_name, 'staff', { from: u.role, to: role }, req.actor);
+    res.json(staffPublic(sid));
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.put('/api/staff/:id/status', requirePerm('staff:edit'), (req: AuthedRequest, res) => {
+  try {
+    const sid = Number(req.params.id);
+    const u = queryOne<StaffRow>('SELECT * FROM staff WHERE id = ?', sid);
+    if (!u) {
+      res.status(404).json({ error: 'Staff member not found' });
+      return;
+    }
+    if (u.id === req.actor!.id) {
+      res.status(403).json({ error: 'You cannot suspend or alter your own status' });
+      return;
+    }
+    if (isSuperAdminEmail(u.email)) {
+      audit('SUPER_ADMIN_PROTECTION_BLOCKED', sid, u.email, 'staff', { endpoint: 'PUT /api/staff/:id/status' }, req.actor);
+      res.status(403).json({ error: 'The protected Super-Admin account cannot be suspended' });
+      return;
+    }
+    const nextStatus = String(req.body?.status || '');
+    if (!['active', 'suspended'].includes(nextStatus) || !['active', 'suspended'].includes(u.status)) {
+      res.status(400).json({ error: 'Only active or suspended accounts can be toggled between active and suspended' });
+      return;
+    }
+    execRun('UPDATE staff SET status = ? WHERE id = ?', nextStatus, sid);
+    if (nextStatus === 'suspended') {
+      execRun('DELETE FROM sessions WHERE staff_id = ?', sid);
+    }
+    audit('STATUS_CHANGED', sid, u.full_name, 'staff', { from: u.status, to: nextStatus }, req.actor);
+    res.json(staffPublic(sid));
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.put('/api/staff/:id/password', requirePerm('staff:edit'), (req: AuthedRequest, res) => {
+  try {
+    const sid = Number(req.params.id);
+    const u = queryOne<StaffRow>('SELECT * FROM staff WHERE id = ?', sid);
+    if (!u) {
+      res.status(404).json({ error: 'Staff member not found' });
+      return;
+    }
+    if (isSuperAdminEmail(u.email) && !isSuperAdminActor(req.actor)) {
+      audit('SUPER_ADMIN_PROTECTION_BLOCKED', sid, u.email, 'staff', { endpoint: 'PUT /api/staff/:id/password' }, req.actor);
+      res.status(403).json({ error: 'Only the Super-Admin can update the Super-Admin password' });
+      return;
+    }
+    const pwErr = passwordProblem(req.body?.password);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+    execRun(
+      'UPDATE staff SET password_hash = ?, failed_logins = 0, locked_until = NULL WHERE id = ?',
+      hashPassword(req.body.password),
+      sid
+    );
+    execRun('DELETE FROM sessions WHERE staff_id = ?', sid);
+    audit('PASSWORD_RESET_COMPLETED', sid, u.full_name, 'staff', { by: 'administrator' }, req.actor);
+    res.json({ message: 'Password reset; staff member must log in again' });
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/staff/:id/audit', requireSuperAdmin, (req, res) => {
+  try {
+    const sid = String(req.params.id);
+    const logs = queryAll('SELECT * FROM audit_logs WHERE target_id = ? ORDER BY id DESC LIMIT 200', sid).map((r: any) => ({
+      ...r,
+      details: r.details ? JSON.parse(r.details) : null,
+    }));
+    res.json(logs);
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/role-permissions', requirePerm('staff:read'), (_req, res) => {
+  try {
+    res.json(queryAll('SELECT * FROM role_permissions ORDER BY role, permission'));
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/email-outbox', requireSuperAdmin, (_req, res) => {
+  try {
+    res.json(queryAll('SELECT * FROM email_outbox ORDER BY id DESC LIMIT 200'));
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+// ============================================================================
+// GENERIC CRUD RESOURCES (products, prices, customers, suppliers, expenses,
+// lpos, lpo_allocations, shipments, invoices, tickets)
+// ============================================================================
+interface ResourceSpec {
+  table: string;
+  cols: string[];
+  required: string[];
+  family: string;
+  auditAction: string;
+  allowDelete: boolean;
+}
+
+const RESOURCES: Record<string, ResourceSpec> = {
+  products: { table: 'products', cols: ['name', 'unit', 'active'], required: ['name'], family: 'orders', auditAction: 'RECORD_MODIFIED', allowDelete: true },
+  prices: { table: 'prices', cols: ['product_id', 'customer_type', 'price', 'effective_from'], required: ['product_id', 'price'], family: 'orders', auditAction: 'RECORD_MODIFIED', allowDelete: true },
+  customers: { table: 'customers', cols: ['name', 'type', 'phone', 'area', 'address'], required: ['name'], family: 'orders', auditAction: 'RECORD_MODIFIED', allowDelete: true },
+  lpos: { table: 'lpos', cols: ['customer_id', 'lpo_number', 'product_id', 'agreed_price', 'note'], required: ['customer_id', 'lpo_number', 'product_id', 'agreed_price'], family: 'orders', auditAction: 'RECORD_MODIFIED', allowDelete: true },
+  lpo_allocations: { table: 'lpo_allocations', cols: ['lpo_id', 'period', 'quantity'], required: ['lpo_id', 'period', 'quantity'], family: 'orders', auditAction: 'RECORD_MODIFIED', allowDelete: true },
+  suppliers: { table: 'suppliers', cols: ['name', 'phone'], required: ['name'], family: 'dispatch', auditAction: 'RECORD_MODIFIED', allowDelete: true },
+  shipments: { table: 'shipments', cols: ['tracking_number', 'order_id', 'destination', 'carrier', 'status', 'vehicle_reg', 'driver', 'eta'], required: ['destination'], family: 'dispatch', auditAction: 'SHIPMENT_UPDATED', allowDelete: true },
+  expenses: { table: 'expenses', cols: ['category', 'amount', 'spent_on', 'note'], required: ['category', 'amount'], family: 'accounts', auditAction: 'RECORD_MODIFIED', allowDelete: true },
+  invoices: { table: 'invoices', cols: ['customer_id', 'order_id', 'total', 'status', 'issue_date', 'due_date', 'items_summary'], required: ['order_id'], family: 'accounts', auditAction: 'INVOICE_MODIFIED', allowDelete: true },
+  tickets: { table: 'support_tickets', cols: ['customer_id', 'customer_name', 'subject', 'priority', 'status', 'assigned_to', 'ai_suggested_resolution'], required: ['subject'], family: 'support', auditAction: 'TICKET_MODIFIED', allowDelete: false },
+};
+
+function firstLabel(row: any): string | null {
+  if (!row || typeof row !== 'object') return null;
+  for (const k of ['order_number', 'invoice_number', 'ticket_number', 'tracking_number', 'delivery_note_no', 'lpo_number', 'name', 'full_name', 'subject']) {
+    if (row[k]) return String(row[k]);
+  }
+  return null;
+}
+
+for (const [resName, spec] of Object.entries(RESOURCES)) {
+  app.get(`/api/${resName}`, requirePerm(`${spec.family}:read`), (req, res) => {
+    try {
+      if (resName === 'invoices') {
+        syncInvoices();
+      }
+      const where: string[] = [];
+      const params: any[] = [];
+      for (const [key, val] of Object.entries(req.query)) {
+        if ((spec.cols.includes(key) || key === 'id') && typeof val === 'string' && val) {
+          where.push(`${key} = ?`);
+          params.push(val);
+        }
+      }
+      const sql = `SELECT * FROM ${spec.table} ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC`;
+      res.json(queryAll(sql, ...params));
+    } catch (err) {
+      handleSqliteError(res, err);
+    }
+  });
+
+  app.get(`/api/${resName}/:id`, requirePerm(`${spec.family}:read`), (req, res) => {
+    try {
+      const row = queryOne(`SELECT * FROM ${spec.table} WHERE id = ?`, Number(req.params.id));
+      if (!row) {
+        res.status(404).json({ error: 'Not found' });
+        return;
+      }
+      res.json(row);
+    } catch (err) {
+      handleSqliteError(res, err);
+    }
+  });
+
+  app.post(`/api/${resName}`, requirePerm(`${spec.family}:create`), (req: AuthedRequest, res) => {
+    try {
+      const data = { ...(req.body || {}) };
+      if (resName === 'shipments') {
+        data.tracking_number = data.tracking_number || nextNumber('shipments', 'tracking_number', 'LV-TRK-', 4);
+      } else if (resName === 'invoices') {
+        const order = queryOne<any>('SELECT * FROM orders WHERE id = ?', Number(data.order_id));
+        if (!order) {
+          res.status(400).json({ error: 'A valid order_id is required' });
+          return;
+        }
+        const items = queryAll<any>(
+          'SELECT oi.quantity, oi.unit_price, p.name FROM order_items oi JOIN products p ON p.id = oi.product_id WHERE oi.order_id = ?',
+          order.id
+        );
+        const total = data.total != null ? Number(data.total) : items.reduce((a, i) => a + i.quantity * i.unit_price, 0);
+        if (!Number.isFinite(total) || total <= 0) {
+          res.status(400).json({ error: 'Invoice total must be above zero' });
+          return;
+        }
+        const summary = data.items_summary || items.map((i) => `${i.quantity} x ${i.name}`).join(', ');
+        const year = new Date().getUTCFullYear();
+        const invNo = nextNumber('invoices', 'invoice_number', `INV-${year}-`, 4);
+        const r = execRun(
+          `INSERT INTO invoices (invoice_number, customer_id, order_id, total, issue_date, due_date, items_summary)
+           VALUES (?, ?, ?, ?, COALESCE(?, date('now')), COALESCE(?, date('now', '+14 days')), ?)`,
+          invNo,
+          order.customer_id,
+          order.id,
+          total,
+          data.issue_date ?? null,
+          data.due_date ?? null,
+          summary
+        );
+        syncInvoices();
+        const created = queryOne('SELECT * FROM invoices WHERE id = ?', r.lastInsertRowid);
+        audit('INVOICE_GENERATED', r.lastInsertRowid, invNo, 'invoices', { order_id: order.id, total }, req.actor);
+        res.status(201).json(created);
+        return;
+      } else if (resName === 'tickets') {
+        if (!data.subject) {
+          res.status(400).json({ error: 'Missing: subject' });
+          return;
+        }
+        if (data.customer_id && !data.customer_name) {
+          const cust = queryOne<{ name: string }>('SELECT name FROM customers WHERE id = ?', Number(data.customer_id));
+          if (cust) data.customer_name = cust.name;
+        }
+        const ticketNo = nextNumber('support_tickets', 'ticket_number', 'SUP-', 4);
+        const cols = ['customer_id', 'customer_name', 'subject', 'priority', 'status', 'assigned_to', 'ai_suggested_resolution'];
+        const present = cols.filter((c) => data[c] !== undefined);
+        const fields = ['ticket_number', ...present];
+        const values = [ticketNo, ...present.map((c) => data[c])];
+        const r = execRun(
+          `INSERT INTO support_tickets (${fields.join(', ')}) VALUES (${fields.map(() => '?').join(', ')})`,
+          ...values
+        );
+        const created = queryOne('SELECT * FROM support_tickets WHERE id = ?', r.lastInsertRowid);
+        audit('TICKET_MODIFIED', r.lastInsertRowid, ticketNo, 'tickets', { method: 'POST' }, req.actor);
+        res.status(201).json(created);
+        return;
+      }
+
+      const missing = spec.required.filter((c) => data[c] === undefined || data[c] === null || data[c] === '');
+      if (missing.length) {
+        res.status(400).json({ error: 'Missing: ' + missing.join(', ') });
+        return;
+      }
+      const fields = spec.cols.filter((c) => data[c] !== undefined);
+      const r = execRun(
+        `INSERT INTO ${spec.table} (${fields.join(', ')}) VALUES (${fields.map(() => '?').join(', ')})`,
+        ...fields.map((f) => data[f])
+      );
+      const created = queryOne(`SELECT * FROM ${spec.table} WHERE id = ?`, r.lastInsertRowid);
+      audit(spec.auditAction, r.lastInsertRowid, firstLabel(created), resName, { method: 'POST' }, req.actor);
+      res.status(201).json(created);
+    } catch (err) {
+      handleSqliteError(res, err);
+    }
+  });
+
+  app.put(`/api/${resName}/:id`, requirePerm(`${spec.family}:edit`), (req: AuthedRequest, res) => {
+    try {
+      const rid = Number(req.params.id);
+      if (!queryOne(`SELECT id FROM ${spec.table} WHERE id = ?`, rid)) {
+        res.status(404).json({ error: 'Not found' });
+        return;
+      }
+      if (resName === 'tickets' && req.body?.status === 'Resolved' && !hasPerm(req.actor!, 'support:resolve')) {
+        res.status(403).json({ error: 'Forbidden: requires support:resolve permission to resolve tickets' });
+        return;
+      }
+      const fields = spec.cols.filter((c) => req.body && req.body[c] !== undefined);
+      if (!fields.length) {
+        res.status(400).json({ error: 'Nothing to update' });
+        return;
+      }
+      execRun(
+        `UPDATE ${spec.table} SET ${fields.map((f) => `${f} = ?`).join(', ')} WHERE id = ?`,
+        ...fields.map((f) => req.body[f]),
+        rid
+      );
+      if (resName === 'tickets' && req.body?.status !== undefined) {
+        const resolvedAt = req.body.status === 'Resolved' ? nowStr() : null;
+        execRun('UPDATE support_tickets SET resolved_at = ? WHERE id = ?', resolvedAt, rid);
+      }
+      const updated = queryOne(`SELECT * FROM ${spec.table} WHERE id = ?`, rid);
+      audit(spec.auditAction, rid, firstLabel(updated), resName, { method: 'PUT', fields }, req.actor);
+      res.json(updated);
+    } catch (err) {
+      handleSqliteError(res, err);
+    }
+  });
+
+  if (spec.allowDelete) {
+    app.delete(`/api/${resName}/:id`, requirePerm(`${spec.family}:delete`), (req: AuthedRequest, res) => {
+      try {
+        const rid = Number(req.params.id);
+        const r = execRun(`DELETE FROM ${spec.table} WHERE id = ?`, rid);
+        if (!r.changes) {
+          res.status(404).json({ error: 'Not found' });
+          return;
+        }
+        audit(spec.auditAction, rid, null, resName, { method: 'DELETE' }, req.actor);
+        res.status(204).end();
+      } catch (err) {
+        handleSqliteError(res, err);
+      }
+    });
+  }
+}
+
+// ============================================================================
+// ORDERS (FULL + BATCH OPERATIONS)
+// ============================================================================
+app.get('/api/orders', requirePerm('orders:read'), (req, res) => {
+  try {
+    const filters: Record<string, string | undefined> = {};
+    for (const k of ['customer_id', 'status', 'lpo_id', 'source', 'assigned_to']) {
+      if (typeof req.query[k] === 'string' && req.query[k]) filters[k] = req.query[k];
+    }
+    res.json(ordersList(filters));
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/orders/:id', requirePerm('orders:read'), (req, res) => {
+  try {
+    const detail = orderDetail(Number(req.params.id));
+    if (!detail) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+    res.json(detail);
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.post('/api/orders', requirePerm('orders:create'), (req: AuthedRequest, res) => {
+  try {
+    const { customer_id, lpo_id, items, order_date, status = 'pending', source = 'portal', assigned_to } = req.body || {};
+    const cust = queryOne<any>('SELECT * FROM customers WHERE id = ?', Number(customer_id));
+    if (!cust) {
+      res.status(400).json({ error: 'A valid customer_id is required' });
+      return;
+    }
+    if (!Array.isArray(items) || !items.length) {
+      res.status(400).json({ error: 'items must be a non-empty list of {product_id, quantity}' });
+      return;
+    }
+    let lpo: any = null;
+    if (lpo_id) {
+      lpo = queryOne('SELECT * FROM lpos WHERE id = ?', Number(lpo_id));
+      if (!lpo) {
+        res.status(400).json({ error: 'lpo_id not found' });
+        return;
+      }
+    }
+
+    const prepared: Array<{ pid: number; qty: number; price: number }> = [];
+    for (const it of items) {
+      const pid = Number(it.product_id || 1);
+      const qty = Number(it.quantity);
+      if (!queryOne('SELECT id FROM products WHERE id = ?', pid)) {
+        res.status(400).json({ error: `Unknown product_id ${pid}` });
+        return;
+      }
+      if (!Number.isInteger(qty) || qty <= 0) {
+        res.status(400).json({ error: 'quantity must be a positive whole number' });
+        return;
+      }
+      let price = it.unit_price != null ? Number(it.unit_price) : null;
+      if (price === null) {
+        price = lpo && lpo.product_id === pid ? Number(lpo.agreed_price) : currentPrice(pid, cust.type);
+      }
+      if (price === null) {
+        res.status(400).json({ error: `No price set for product ${pid}` });
+        return;
+      }
+      prepared.push({ pid, qty, price });
+    }
+
+    const db = getDb();
+    db.exec('BEGIN');
+    let orderId = 0;
+    try {
+      const year = new Date().getUTCFullYear();
+      const orderNo = nextNumber('orders', 'order_number', `SO-${year}-`, 3);
+      const rep = assigned_to ?? req.actor!.id;
+      const oRes = execRun(
+        `INSERT INTO orders (order_number, customer_id, lpo_id, assigned_to, order_date, status, source)
+         VALUES (?, ?, ?, ?, COALESCE(?, date('now')), ?, ?)`,
+        orderNo,
+        cust.id,
+        lpo ? lpo.id : null,
+        rep,
+        order_date ?? null,
+        status,
+        source
+      );
+      orderId = oRes.lastInsertRowid;
+      for (const item of prepared) {
+        execRun(
+          'INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (?, ?, ?, ?)',
+          orderId,
+          item.pid,
+          item.qty,
+          item.price
+        );
+      }
+      db.exec('COMMIT');
+    } catch (innerErr) {
+      db.exec('ROLLBACK');
+      throw innerErr;
+    }
+
+    const detail = orderDetail(orderId);
+    audit('ORDER_MODIFIED', orderId, detail?.order_number || null, 'orders', { method: 'POST' }, req.actor);
+    res.status(201).json(detail);
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.put('/api/orders/:id', requirePerm('orders:edit'), (req: AuthedRequest, res) => {
+  try {
+    const oid = Number(req.params.id);
+    if (!queryOne('SELECT id FROM orders WHERE id = ?', oid)) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+    const fields = ['status', 'assigned_to', 'source'].filter((c) => req.body && req.body[c] !== undefined);
+    if (!fields.length) {
+      res.status(400).json({ error: 'You can update: status, assigned_to, source' });
+      return;
+    }
+    execRun(
+      `UPDATE orders SET ${fields.map((f) => `${f} = ?`).join(', ')} WHERE id = ?`,
+      ...fields.map((f) => req.body[f]),
+      oid
+    );
+    const detail = orderDetail(oid);
+    audit('ORDER_MODIFIED', oid, detail?.order_number || null, 'orders', { status: detail?.status }, req.actor);
+    res.json(detail);
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.post('/api/orders/batch-status', requirePerm('orders:edit'), (req: AuthedRequest, res) => {
+  try {
+    const { orderIds, status } = req.body || {};
+    if (!Array.isArray(orderIds) || !orderIds.length) {
+      res.status(400).json({ error: 'orderIds must be a non-empty array' });
+      return;
+    }
+    const allowedStatuses = ['draft', 'pending', 'confirmed', 'processing', 'delivered', 'cancelled'];
+    if (!allowedStatuses.includes(status)) {
+      res.status(400).json({ error: `status must be one of: ${allowedStatuses.join(', ')}` });
+      return;
+    }
+    const ids = orderIds.map((x: any) => Number(x)).filter((n: number) => Number.isInteger(n) && n > 0);
+    if (!ids.length) {
+      res.status(400).json({ error: 'No valid numeric order IDs provided' });
+      return;
+    }
+    const db = getDb();
+    db.exec('BEGIN');
+    try {
+      for (const id of ids) {
+        execRun('UPDATE orders SET status = ? WHERE id = ?', status, id);
+      }
+      db.exec('COMMIT');
+    } catch (innerErr) {
+      db.exec('ROLLBACK');
+      throw innerErr;
+    }
+    audit('ORDER_BATCH_UPDATED', ids.join(','), `${ids.length} orders`, 'orders', { status, count: ids.length }, req.actor);
+    res.json({ updatedCount: ids.length, status });
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.delete('/api/orders/:id', requirePerm('orders:delete'), (req: AuthedRequest, res) => {
+  try {
+    const oid = Number(req.params.id);
+    const existing = queryOne<any>('SELECT * FROM orders WHERE id = ?', oid);
+    if (!existing) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+    for (const table of ['payments', 'deliveries', 'shipments', 'invoices']) {
+      if (queryOne(`SELECT 1 AS x FROM ${table} WHERE order_id = ? LIMIT 1`, oid)) {
+        res.status(400).json({ error: `Order already has ${table}; set status to 'cancelled' instead` });
+        return;
+      }
+    }
+    execRun('DELETE FROM order_items WHERE order_id = ?', oid);
+    execRun('DELETE FROM orders WHERE id = ?', oid);
+    audit('ORDER_MODIFIED', oid, existing.order_number, 'orders', { method: 'DELETE' }, req.actor);
+    res.status(204).end();
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+// ============================================================================
+// DELIVERIES, PAYMENTS, STOCK
+// ============================================================================
+app.get('/api/deliveries', requirePerm('dispatch:read'), (_req, res) => {
+  try {
+    res.json(
+      queryAll(
+        `SELECT d.*, o.order_number, c.name AS customer_name
+         FROM deliveries d
+         JOIN orders o ON o.id = d.order_id
+         JOIN customers c ON c.id = o.customer_id
+         ORDER BY d.id DESC`
+      )
+    );
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.post('/api/deliveries', requirePerm('dispatch:create'), (req: AuthedRequest, res) => {
+  try {
+    const {
+      order_id,
+      shipment_id = null,
+      delivery_date = null,
+      vehicle_reg = null,
+      driver = null,
+      quantity_delivered,
+      received_by = null,
+      broken_trays = 0,
+      delivery_note_no = null,
+      product_id = null,
+    } = req.body || {};
+
+    const order = queryOne<any>('SELECT * FROM orders WHERE id = ?', Number(order_id));
+    if (!order) {
+      res.status(400).json({ error: 'A valid order_id is required' });
+      return;
+    }
+    const qty = Number(quantity_delivered);
+    const broken = Number(broken_trays || 0);
+    if (!Number.isInteger(qty) || qty <= 0 || !Number.isInteger(broken) || broken < 0) {
+      res.status(400).json({ error: 'quantity_delivered must be a positive whole number' });
+      return;
+    }
+
+    let pid = product_id ? Number(product_id) : null;
+    if (!pid) {
+      const first = queryOne<{ product_id: number }>('SELECT product_id FROM order_items WHERE order_id = ? LIMIT 1', order.id);
+      pid = first?.product_id ?? 1;
+    }
+
+    const noteNo = String(delivery_note_no || '').trim() || nextDeliveryNoteNo();
+    const db = getDb();
+    db.exec('BEGIN');
+    let deliveryId = 0;
+    try {
+      const dRes = execRun(
+        `INSERT INTO deliveries (delivery_note_no, order_id, shipment_id, delivery_date, vehicle_reg, driver, quantity_delivered, received_by, broken_trays)
+         VALUES (?, ?, ?, COALESCE(?, date('now')), ?, ?, ?, ?, ?)`,
+        noteNo,
+        order.id,
+        shipment_id ? Number(shipment_id) : null,
+        delivery_date,
+        vehicle_reg,
+        driver,
+        qty,
+        received_by,
+        broken
+      );
+      deliveryId = dRes.lastInsertRowid;
+
+      execRun(
+        `INSERT INTO stock_movements (product_id, movement, quantity, moved_on, note)
+         VALUES (?, 'sale', ?, COALESCE(?, date('now')), ?)`,
+        pid,
+        -qty,
+        delivery_date,
+        `Delivery note ${noteNo}`
+      );
+      if (broken > 0) {
+        execRun(
+          `INSERT INTO stock_movements (product_id, movement, quantity, moved_on, note)
+           VALUES (?, 'breakage', ?, COALESCE(?, date('now')), ?)`,
+          pid,
+          -broken,
+          delivery_date,
+          `Broken on delivery note ${noteNo}`
+        );
+      }
+      execRun("UPDATE orders SET status = 'delivered' WHERE id = ?", order.id);
+      if (shipment_id) {
+        execRun("UPDATE shipments SET status = 'Delivered' WHERE id = ?", Number(shipment_id));
+      } else {
+        execRun("UPDATE shipments SET status = 'Delivered' WHERE order_id = ?", order.id);
+      }
+      db.exec('COMMIT');
+    } catch (innerErr) {
+      db.exec('ROLLBACK');
+      throw innerErr;
+    }
+
+    const created = queryOne('SELECT * FROM deliveries WHERE id = ?', deliveryId);
+    audit('SHIPMENT_UPDATED', deliveryId, noteNo, 'deliveries', { order_id: order.id, qty, broken }, req.actor);
+    res.status(201).json(created);
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/payments', requirePerm('accounts:read'), (_req, res) => {
+  try {
+    res.json(
+      queryAll(
+        `SELECT p.*, o.order_number, c.name AS customer_name
+         FROM payments p
+         JOIN orders o ON o.id = p.order_id
+         JOIN customers c ON c.id = o.customer_id
+         ORDER BY p.id DESC`
+      )
+    );
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.post('/api/payments', requirePerm('accounts:create'), (req: AuthedRequest, res) => {
+  try {
+    const { order_id, amount, method = 'mpesa', mpesa_code = null } = req.body || {};
+    if (!queryOne('SELECT id FROM orders WHERE id = ?', Number(order_id))) {
+      res.status(400).json({ error: 'A valid order_id is required' });
+      return;
+    }
+    const amt = Number(amount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      res.status(400).json({ error: 'amount must be a positive number' });
+      return;
+    }
+    const r = execRun(
+      'INSERT INTO payments (order_id, amount, method, mpesa_code) VALUES (?, ?, ?, ?)',
+      Number(order_id),
+      amt,
+      method,
+      mpesa_code ? String(mpesa_code).trim().toUpperCase() : null
+    );
+    syncInvoices();
+    const created = queryOne('SELECT * FROM payments WHERE id = ?', r.lastInsertRowid);
+    audit('PAYMENT_RECORDED', r.lastInsertRowid, String(mpesa_code || `PAY-${r.lastInsertRowid}`), 'payments', { order_id, amount: amt, method }, req.actor);
+    res.status(201).json(created);
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/stock', requirePerm('dispatch:read'), (_req, res) => {
+  try {
+    res.json(stockOnHand());
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/stock/movements', requirePerm('dispatch:read'), (_req, res) => {
+  try {
+    res.json(
+      queryAll(
+        `SELECT m.*, p.name AS product_name, s.name AS supplier_name
+         FROM stock_movements m
+         JOIN products p ON p.id = m.product_id
+         LEFT JOIN suppliers s ON s.id = m.supplier_id
+         ORDER BY m.id DESC`
+      )
+    );
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.post('/api/stock/:kind', requirePerm('dispatch:create'), (req: AuthedRequest, res) => {
+  try {
+    const kind = String(req.params.kind);
+    if (!['purchase', 'breakage', 'adjustment'].includes(kind)) {
+      res.status(400).json({ error: 'Stock movement kind must be purchase, breakage, or adjustment' });
+      return;
+    }
+    const { product_id = 1, quantity, unit_cost = null, supplier_id = null, note = null } = req.body || {};
+    if (!queryOne('SELECT id FROM products WHERE id = ?', Number(product_id))) {
+      res.status(400).json({ error: 'A valid product_id is required' });
+      return;
+    }
+    let qty = Number(quantity);
+    if (!Number.isInteger(qty) || qty === 0) {
+      res.status(400).json({ error: 'quantity must be a non-zero whole number' });
+      return;
+    }
+    qty = kind === 'purchase' ? Math.abs(qty) : kind === 'breakage' ? -Math.abs(qty) : qty;
+    const r = execRun(
+      `INSERT INTO stock_movements (product_id, movement, quantity, unit_cost, supplier_id, note)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      Number(product_id),
+      kind,
+      qty,
+      unit_cost != null ? Number(unit_cost) : null,
+      supplier_id ? Number(supplier_id) : null,
+      note
+    );
+    const created = queryOne('SELECT * FROM stock_movements WHERE id = ?', r.lastInsertRowid);
+    audit('STOCK_CHANGED', r.lastInsertRowid, kind, 'stock', { quantity: qty, note }, req.actor);
+    res.status(201).json(created);
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+// ============================================================================
+// REPORTS, AUDIT TRAIL, BACKUPS
+// ============================================================================
+app.get('/api/reports/summary', requirePerm('accounts:read'), (_req, res) => {
+  try {
+    syncInvoices();
+    const sales =
+      queryOne<{ v: number }>(
+        "SELECT COALESCE(SUM(oi.quantity * oi.unit_price), 0) AS v FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.status != 'cancelled'"
+      )?.v || 0;
+    const received =
+      queryOne<{ v: number }>(
+        "SELECT COALESCE(SUM(p.amount), 0) AS v FROM payments p JOIN orders o ON o.id = p.order_id WHERE o.status != 'cancelled'"
+      )?.v || 0;
+    const purchases =
+      queryOne<{ v: number }>("SELECT COALESCE(SUM(quantity * COALESCE(unit_cost, 0)), 0) AS v FROM stock_movements WHERE movement = 'purchase'")?.v || 0;
+    const expenses = queryOne<{ v: number }>('SELECT COALESCE(SUM(amount), 0) AS v FROM expenses')?.v || 0;
+    const overdue = queryOne<{ n: number }>("SELECT COUNT(*) AS n FROM invoices WHERE status = 'Overdue'")?.n || 0;
+    const openTickets = queryOne<{ n: number }>("SELECT COUNT(*) AS n FROM support_tickets WHERE status != 'Resolved'")?.n || 0;
+    const shipmentsInProgress = queryOne<{ n: number }>("SELECT COUNT(*) AS n FROM shipments WHERE status != 'Delivered'")?.n || 0;
+
+    res.json({
+      sales_billed: sales,
+      payments_received: received,
+      outstanding: sales - received,
+      stock_purchases: purchases,
+      expenses,
+      cash_position: received - purchases - expenses,
+      invoices_overdue: overdue,
+      open_tickets: openTickets,
+      shipments_in_progress: shipmentsInProgress,
+    });
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/reports/balances', requirePerm('accounts:read'), (_req, res) => {
+  try {
+    const out = queryAll<Record<string, any>>(
+      `SELECT c.id, c.name, c.type, c.area, c.phone,
+         COALESCE((SELECT SUM(oi.quantity * oi.unit_price) FROM orders o
+                   JOIN order_items oi ON oi.order_id = o.id
+                   WHERE o.customer_id = c.id AND o.status != 'cancelled'), 0) AS billed,
+         COALESCE((SELECT SUM(p.amount) FROM orders o
+                   JOIN payments p ON p.order_id = o.id
+                   WHERE o.customer_id = c.id AND o.status != 'cancelled'), 0) AS paid
+       FROM customers c ORDER BY billed DESC`
+    );
+    res.json(out.map((r) => ({ ...r, owing: Number(r.billed) - Number(r.paid) })));
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/reports/lpo', requirePerm('accounts:read'), (_req, res) => {
+  try {
+    const out = queryAll<Record<string, any>>(
+      `SELECT l.id AS lpo_id, l.lpo_number, l.agreed_price, c.name AS customer, a.period, a.quantity AS allocated,
+         COALESCE((SELECT SUM(d.quantity_delivered) FROM deliveries d
+                   JOIN orders o ON o.id = d.order_id
+                   WHERE o.lpo_id = l.id AND substr(d.delivery_date, 1, 7) = a.period), 0) AS delivered
+       FROM lpo_allocations a
+       JOIN lpos l ON l.id = a.lpo_id
+       JOIN customers c ON c.id = l.customer_id
+       ORDER BY a.period`
+    );
+    res.json(out.map((r) => ({ ...r, remaining: Number(r.allocated) - Number(r.delivered) })));
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/reports/by-area', requirePerm('accounts:read'), (_req, res) => {
+  try {
+    res.json(
+      queryAll(
+        `SELECT COALESCE(c.area, 'Unknown') AS area, COUNT(DISTINCT o.id) AS orders,
+                COALESCE(SUM(oi.quantity), 0) AS trays, COALESCE(SUM(oi.quantity * oi.unit_price), 0) AS sales
+         FROM customers c
+         JOIN orders o ON o.customer_id = c.id
+         JOIN order_items oi ON oi.order_id = o.id
+         WHERE o.status != 'cancelled'
+         GROUP BY c.area ORDER BY sales DESC`
+      )
+    );
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+function queryAuditRows(query: any, limit: number) {
+  const where: string[] = [];
+  const params: any[] = [];
+  for (const col of ['action', 'actor_id', 'resource', 'target_id']) {
+    if (typeof query[col] === 'string' && query[col]) {
+      where.push(`${col} = ?`);
+      params.push(query[col]);
+    }
+  }
+  if (typeof query.since === 'string' && query.since) {
+    where.push('logged_at >= ?');
+    params.push(query.since);
+  }
+  const sql = `SELECT * FROM audit_logs ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC LIMIT ?`;
+  return queryAll(sql, ...params, limit).map((r: any) => ({
+    ...r,
+    details: r.details ? JSON.parse(r.details) : null,
+  }));
+}
+
+app.get('/api/audit-logs', requireSuperAdmin, (req, res) => {
+  try {
+    const rawLimit = Number(req.query.limit || 100);
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 1000) : 100;
+    res.json(queryAuditRows(req.query, limit));
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/audit-logs/export', requireSuperAdmin, (req: AuthedRequest, res) => {
+  try {
+    const rowsOut = queryAuditRows(req.query, 100_000);
+    audit('REPORT_EXPORTED', null, 'audit-logs', 'audit', { rows: rowsOut.length }, req.actor);
+    res.json(rowsOut);
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+const SNAPSHOT_TABLES = [
+  'role_permissions',
+  'permission_overrides',
+  'audit_logs',
+  'products',
+  'prices',
+  'customers',
+  'lpos',
+  'lpo_allocations',
+  'orders',
+  'order_items',
+  'shipments',
+  'deliveries',
+  'payments',
+  'invoices',
+  'support_tickets',
+  'suppliers',
+  'stock_movements',
+  'expenses',
+];
+
+function formatBackupRow(row: any) {
+  if (!row) return null;
+  return {
+    ...row,
+    record_counts: row.record_counts ? JSON.parse(row.record_counts) : null,
+  };
+}
+
+app.get('/api/backups', requireSuperAdmin, (_req, res) => {
+  try {
+    const list = queryAll('SELECT * FROM backups ORDER BY id DESC').map(formatBackupRow);
+    res.json(list);
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.post('/api/backups', requireSuperAdmin, (req: AuthedRequest, res) => {
+  try {
+    const data: Record<string, any[]> = {
+      staff: queryAll(`SELECT ${STAFF_PUBLIC_COLS} FROM staff`),
+    };
+    for (const table of SNAPSHOT_TABLES) {
+      data[table] = queryAll(`SELECT * FROM ${table}`);
+    }
+    const counts: Record<string, number> = {};
+    for (const [k, arr] of Object.entries(data)) {
+      counts[k] = arr.length;
+    }
+    const text = JSON.stringify(
+      {
+        version: 'lymbo-master-1',
+        createdAt: nowStr(),
+        createdBy: req.actor!.name,
+        data,
+      },
+      null,
+      2
+    );
+    const filename = `lymbo-snapshot-${Date.now()}.json`;
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    fs.writeFileSync(path.join(BACKUP_DIR, filename), text, 'utf8');
+
+    const checksum = sha256Hex(Buffer.from(text, 'utf8'));
+    const sizeBytes = Buffer.byteLength(text, 'utf8');
+    const r = execRun(
+      'INSERT INTO backups (filename, created_by, size_bytes, checksum, record_counts) VALUES (?, ?, ?, ?, ?)',
+      filename,
+      req.actor!.name,
+      sizeBytes,
+      checksum,
+      JSON.stringify(counts)
+    );
+    audit('BACKUP_CREATED', r.lastInsertRowid, filename, 'backups', { records: counts }, req.actor);
+    res.status(201).json(formatBackupRow(queryOne('SELECT * FROM backups WHERE id = ?', r.lastInsertRowid)));
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.get('/api/backups/:id/download', requireSuperAdmin, (req: AuthedRequest, res) => {
+  try {
+    const bid = Number(req.params.id);
+    const row = formatBackupRow(queryOne('SELECT * FROM backups WHERE id = ?', bid));
+    if (!row) {
+      res.status(404).json({ error: 'Backup not found' });
+      return;
+    }
+    const filePath = path.join(BACKUP_DIR, path.basename(row.filename));
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Backup file missing from server storage' });
+      return;
+    }
+    const content = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    audit('BACKUP_DOWNLOADED', bid, row.filename, 'backups', null, req.actor);
+    res.json(content);
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+// ============================================================================
+// VITE DEV MIDDLEWARE / PRODUCTION STATIC HOSTING (SPA)
+// ============================================================================
+async function startServer(): Promise<void> {
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer } = await import('vite');
+    const vite = await createServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(path.resolve(__dirname, 'dist')));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+    });
+  }
+
+  app.listen(PORT, HOST, () => {
+    console.log(`Lymbo Ventures server running on http://${HOST}:${PORT} (today: ${todayStr()})`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Lymbo Ventures server:', err);
+  process.exit(1);
+});

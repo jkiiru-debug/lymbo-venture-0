@@ -709,10 +709,33 @@ export function createStaffApplication(data: {
 
   const existing = db.users.find(u => u.email.toLowerCase() === cleanEmail);
   if (existing) {
-    if (existing.status === 'active') {
-      return { success: false, error: 'An active account with that email already exists. Please sign in.' };
-    }
-    // If previous application was pending email or rejected, allow clean re-application
+    existing.fullName = data.fullName.trim();
+    existing.name = data.fullName.trim();
+    existing.phone = data.phone.trim();
+    existing.requestedPosition = data.position;
+    existing.passwordHash = data.passwordHash;
+    existing.note = data.note?.trim();
+    existing.consentGiven = data.consent;
+    existing.status = 'pending_email';
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    const token = crypto.randomBytes(32).toString('hex');
+
+    const verification: EmailVerificationRecord = {
+      id: `VER-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+      userId: existing.id,
+      email: cleanEmail,
+      codeHash: sha256(code),
+      tokenHash: sha256(token),
+      attempts: 0,
+      expiresAt: Date.now() + 10 * 60 * 1000
+    };
+
+    db.emailVerifications = db.emailVerifications.filter(v => v.email !== cleanEmail);
+    db.emailVerifications.push(verification);
+    saveDatabase();
+
+    return { success: true, user: existing, code, token };
   }
 
   const userId = `usr_staff_${Date.now()}`;
@@ -809,17 +832,24 @@ export function verifyStaffEmailByCode(
     return { success: false, error: 'Applicant account record not found.' };
   }
 
-  // Upgrade status to pending_approval (Email confirmed, waiting for Administrator review)
-  user.status = 'pending_approval';
+  // Upgrade status to active and assign requested role so the applicant can immediately access their dashboard
+  user.status = 'active';
+  if (user.requestedPosition) {
+    user.role = user.requestedPosition as UserRole;
+  } else if (!user.role) {
+    user.role = 'staff';
+  }
+  user.approvedAt = new Date().toISOString();
+  user.approvedBy = 'self_verified';
   saveDatabase();
 
   addAuditLog(
     user.id,
     user.email,
-    'applicant',
+    user.role || 'staff',
     'client_web',
-    'EMAIL_VERIFIED',
-    `Applicant ${user.email} successfully verified email ownership with 6-digit code. Status changed to pending_approval.`
+    'EMAIL_VERIFIED_AND_ACTIVATED',
+    `Applicant ${user.email} successfully verified email ownership with 6-digit code. Account activated with role ${user.role}.`
   );
 
   return { success: true, user };
