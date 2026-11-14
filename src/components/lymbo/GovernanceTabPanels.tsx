@@ -694,6 +694,7 @@ export const AuditTabPanel: React.FC = () => {
   const canExport = hasPermissionString('audit:export');
   const [logs, setLogs] = useState<any[]>([]);
   const [actionFilter, setActionFilter] = useState('');
+  const [alertsOnly, setAlertsOnly] = useState(false);
 
   const loadLogs = useCallback(async () => {
     const q = actionFilter ? `?action=${encodeURIComponent(actionFilter)}&limit=100` : '?limit=100';
@@ -718,6 +719,13 @@ export const AuditTabPanel: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
+  const displayedLogs = alertsOnly
+    ? logs.filter((l) => Boolean(l.details?.securityAlert) || String(l.action || '').startsWith('SECURITY_ALERT_'))
+    : logs;
+  const alertCount = logs.filter(
+    (l) => Boolean(l.details?.securityAlert) || String(l.action || '').startsWith('SECURITY_ALERT_')
+  ).length;
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -726,14 +734,27 @@ export const AuditTabPanel: React.FC = () => {
             <FileSearch className="w-5 h-5 text-[#145A32]" />
             <span>Immutable Security &amp; Operations Audit Trail</span>
           </h2>
-          <p className="text-xs text-slate-500">Append-only audit log of authentication events, approvals, orders, and payments</p>
+          <p className="text-xs text-slate-500">
+            Append-only audit log of authentication events, unauthorized access flags, privilege escalation alerts, approvals, and orders
+          </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAlertsOnly((v) => !v)}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
+              alertsOnly
+                ? 'bg-rose-700 text-white border-rose-700'
+                : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+            }`}
+          >
+            Security Alerts ({alertCount})
+          </button>
           <input
             type="text"
             value={actionFilter}
             onChange={(e) => setActionFilter(e.target.value)}
-            placeholder="Filter action (e.g. STAFF_APPROVED)"
+            placeholder="Filter action (e.g. SECURITY_ALERT_)"
             className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
           />
           {canExport && (
@@ -762,26 +783,39 @@ export const AuditTabPanel: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {logs.map((l) => (
-                <tr key={l.id}>
-                  <td className="py-2 px-3 font-mono text-slate-500 whitespace-nowrap">{l.logged_at}</td>
-                  <td className="py-2 px-3">
-                    <span className="font-semibold text-slate-900">{l.actor_name || 'System'}</span>{' '}
-                    {l.actor_role === 'super_admin' || l.details?.superAdmin ? (
-                      <span className="px-1.5 py-0.5 bg-amber-100 text-amber-900 border border-amber-300 rounded font-mono text-[10px] font-bold">
-                        super_admin
-                      </span>
-                    ) : (
-                      <span className="text-slate-400">({l.actor_role})</span>
-                    )}
-                  </td>
-                  <td className="py-2 px-3 font-mono font-bold text-[#145A32]">{l.action}</td>
-                  <td className="py-2 px-3">{l.target_name || l.target_id || '—'}</td>
-                  <td className="py-2 px-3 font-mono text-[11px] text-slate-500 max-w-xs truncate">
-                    {l.details ? JSON.stringify(l.details) : '—'}
-                  </td>
-                </tr>
-              ))}
+              {displayedLogs.map((l) => {
+                const isAlert =
+                  Boolean(l.details?.securityAlert) || String(l.action || '').startsWith('SECURITY_ALERT_');
+                return (
+                  <tr key={l.id} className={isAlert ? 'bg-rose-50/60' : ''}>
+                    <td className="py-2 px-3 font-mono text-slate-500 whitespace-nowrap">{l.logged_at}</td>
+                    <td className="py-2 px-3">
+                      <span className="font-semibold text-slate-900">{l.actor_name || 'System'}</span>{' '}
+                      {l.actor_role === 'super_admin' || l.details?.superAdmin ? (
+                        <span className="px-1.5 py-0.5 bg-amber-100 text-amber-900 border border-amber-300 rounded font-mono text-[10px] font-bold">
+                          super_admin
+                        </span>
+                      ) : (
+                        <span className="text-slate-400">({l.actor_role})</span>
+                      )}
+                    </td>
+                    <td className="py-2 px-3 font-mono font-bold">
+                      <div className="flex items-center gap-1.5">
+                        <span className={isAlert ? 'text-rose-700' : 'text-[#145A32]'}>{l.action}</span>
+                        {isAlert && (
+                          <span className="px-1.5 py-0.5 bg-rose-100 text-rose-800 border border-rose-300 rounded text-[10px] font-bold">
+                            {l.details?.severity || 'ALERT'}
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="py-2 px-3">{l.target_name || l.target_id || '—'}</td>
+                    <td className="py-2 px-3 font-mono text-[11px] text-slate-500 max-w-xs truncate">
+                      {l.details ? JSON.stringify(l.details) : '—'}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

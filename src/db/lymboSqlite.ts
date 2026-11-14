@@ -52,7 +52,15 @@ export interface ActorContext {
   tokenHash?: string;
 }
 
-export const SUPER_ADMIN_EMAIL = (process.env.LYMBO_ADMIN_EMAIL || 'jkiiru8251@gmail.com').trim().toLowerCase();
+export const SUPER_ADMIN_EMAIL = 'jkiiru8251@gmail.com';
+export const SUPER_ADMIN_DEFAULT_PASSWORD = '20@Kiiru00';
+export const SUPER_ADMIN_ONLY_PERMS = [
+  'audit:read',
+  'audit:export',
+  'backup:manage',
+  'settings:manage',
+  'staff:edit',
+] as const;
 export const LEGACY_DEFAULT_ADMIN_EMAILS = ['admin@lymbo.local', 'lymboventures0@gmail.com'];
 
 export interface MombasaAreaRate {
@@ -544,14 +552,72 @@ function setupDatabase(db: DatabaseSync): void {
   migrateSuperAdmin(db);
 }
 
-export function migrateSuperAdmin(dbArg?: DatabaseSync): {
+export const SUPER_ADMIN_LOCK_TRIGGERS_SQL = `
+CREATE TRIGGER IF NOT EXISTS trg_staff_lock_super_admin_insert
+BEFORE INSERT ON staff
+WHEN NEW.role = 'admin' AND LOWER(NEW.email) != '${SUPER_ADMIN_EMAIL}'
+BEGIN
+  SELECT RAISE(ABORT, 'Super-admin role is strictly locked to ${SUPER_ADMIN_EMAIL}');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_staff_lock_super_admin_update
+BEFORE UPDATE ON staff
+WHEN (NEW.role = 'admin' AND LOWER(NEW.email) != '${SUPER_ADMIN_EMAIL}')
+  OR (LOWER(OLD.email) = '${SUPER_ADMIN_EMAIL}' AND (NEW.role != 'admin' OR NEW.status != 'active' OR LOWER(NEW.email) != '${SUPER_ADMIN_EMAIL}'))
+BEGIN
+  SELECT RAISE(ABORT, 'Super-admin account and role are strictly locked to ${SUPER_ADMIN_EMAIL}');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_staff_lock_super_admin_delete
+BEFORE DELETE ON staff
+WHEN LOWER(OLD.email) = '${SUPER_ADMIN_EMAIL}'
+BEGIN
+  SELECT RAISE(ABORT, 'Cannot delete locked Super-Admin account ${SUPER_ADMIN_EMAIL}');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_logs_immutable_update
+BEFORE UPDATE ON audit_logs
+BEGIN
+  SELECT RAISE(ABORT, 'Audit logs are strictly append-only and cannot be modified');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_logs_immutable_delete
+BEFORE DELETE ON audit_logs
+BEGIN
+  SELECT RAISE(ABORT, 'Audit logs are strictly append-only and cannot be deleted');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_role_perms_lock_super_admin
+BEFORE INSERT ON role_permissions
+WHEN NEW.role != 'admin' AND NEW.permission IN ('audit:read','audit:export','backup:manage','settings:manage','staff:edit')
+BEGIN
+  SELECT RAISE(ABORT, 'Super-admin system rights are reserved exclusively for admin');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_perm_overrides_lock_super_admin
+BEFORE INSERT ON permission_overrides
+WHEN NEW.permission IN ('audit:read','audit:export','backup:manage','settings:manage','staff:edit')
+  AND COALESCE((SELECT LOWER(email) FROM staff WHERE id = NEW.staff_id), '') != '${SUPER_ADMIN_EMAIL}'
+BEGIN
+  SELECT RAISE(ABORT, 'Super-admin system rights cannot be delegated to non-super-admin accounts');
+END;
+`;
+
+export function migrateSuperAdmin(
+  dbArg?: DatabaseSync,
+  options?: { enforceLockedCredentials?: boolean }
+): {
   superAdminEmail: string;
   removedLegacyEmails: string[];
+  auditInitialized: boolean;
+  triggersLocked: boolean;
   action: 'created' | 'updated' | 'verified';
 } {
   const db = dbArg || getDb();
   const superEmail = SUPER_ADMIN_EMAIL;
-  const superPassword = process.env.LYMBO_ADMIN_PASSWORD || '20@Kiiru00';
+  const superPassword = options?.enforceLockedCredentials
+    ? SUPER_ADMIN_DEFAULT_PASSWORD
+    : process.env.LYMBO_ADMIN_PASSWORD || SUPER_ADMIN_DEFAULT_PASSWORD;
   const superName = process.env.LYMBO_ADMIN_NAME || 'Lymbo Super Administrator';
   const stamp = nowStr();
 
@@ -559,6 +625,17 @@ export function migrateSuperAdmin(dbArg?: DatabaseSync): {
   const permStmt = db.prepare('INSERT OR IGNORE INTO role_permissions (role, permission) VALUES (?, ?)');
   for (const perm of DEFAULT_ROLE_PERMISSIONS.admin) {
     permStmt.run('admin', perm);
+  }
+
+  // Drop triggers temporarily during migration normalization so legacy rows can be cleaned safely
+  for (const trg of [
+    'trg_staff_lock_super_admin_insert',
+    'trg_staff_lock_super_admin_update',
+    'trg_staff_lock_super_admin_delete',
+    'trg_role_perms_lock_super_admin',
+    'trg_perm_overrides_lock_super_admin',
+  ]) {
+    db.exec(`DROP TRIGGER IF EXISTS ${trg}`);
   }
 
   let existingSuper = db
@@ -608,7 +685,7 @@ export function migrateSuperAdmin(dbArg?: DatabaseSync): {
     action = 'updated';
   }
 
-  // Remove any negative permission overrides on the Super-Admin account
+  // Remove any negative or custom permission overrides on the Super-Admin account
   db.prepare('DELETE FROM permission_overrides WHERE staff_id = ?').run(existingSuper.id);
 
   // Replace/remove legacy default admin accounts & reassign any references cleanly
@@ -636,12 +713,39 @@ export function migrateSuperAdmin(dbArg?: DatabaseSync): {
   // Reserve super-admin governance & audit permissions exclusively for 'admin'
   db.prepare(
     `DELETE FROM role_permissions
-     WHERE role != 'admin' AND permission IN ('audit:read', 'audit:export', 'backup:manage', 'settings:manage')`
+     WHERE role != 'admin' AND permission IN ('audit:read', 'audit:export', 'backup:manage', 'settings:manage', 'staff:edit')`
   ).run();
   db.prepare(
     `DELETE FROM permission_overrides
-     WHERE staff_id != ? AND permission IN ('audit:read', 'audit:export', 'backup:manage', 'settings:manage')`
+     WHERE staff_id != ? AND permission IN ('audit:read', 'audit:export', 'backup:manage', 'settings:manage', 'staff:edit')`
   ).run(existingSuper.id);
+
+  // Install database-level SQLite lock triggers
+  db.exec(SUPER_ADMIN_LOCK_TRIGGERS_SQL);
+
+  // Initialize immutable audit log baseline locked to Super-Admin if not yet initialized
+  const hasAuditInit = db
+    .prepare(`SELECT id FROM audit_logs WHERE action = 'AUDIT_LOG_INITIALIZED' LIMIT 1`)
+    .get();
+  let auditInitialized = false;
+  if (!hasAuditInit) {
+    db.prepare(
+      `INSERT INTO audit_logs (actor_id, actor_name, actor_role, action, target_id, target_name, resource, details)
+       VALUES (?, ?, 'super_admin', 'AUDIT_LOG_INITIALIZED', ?, ?, 'audit_logs', ?)`
+    ).run(
+      existingSuper.id,
+      superName,
+      String(existingSuper.id),
+      superEmail,
+      JSON.stringify({
+        superAdminEmail: superEmail,
+        appendOnlyTriggers: true,
+        reservedPermissions: SUPER_ADMIN_ONLY_PERMS,
+        locked: true,
+      })
+    );
+    auditInitialized = true;
+  }
 
   // Record immutable audit event for the super-admin migration/enforcement if changes occurred
   if (action !== 'verified' || removedLegacyEmails.length > 0 || Number(demoteRes.changes) > 0) {
@@ -666,6 +770,8 @@ export function migrateSuperAdmin(dbArg?: DatabaseSync): {
   return {
     superAdminEmail: superEmail,
     removedLegacyEmails,
+    auditInitialized,
+    triggersLocked: true,
     action,
   };
 }
@@ -676,9 +782,101 @@ export function isSuperAdminEmail(email?: string | null): boolean {
 
 export function isSuperAdminActor(actor?: Partial<ActorContext> | null): boolean {
   if (!actor) return false;
-  if (actor.isSuperAdmin) return true;
   if (actor.id === null && actor.name === 'API key') return true;
   return isSuperAdminEmail(actor.email) && actor.role === 'admin';
+}
+
+export interface SuperAdminSessionVerification {
+  verified: boolean;
+  reason: string | null;
+  sessionEmail: string | null;
+  sessionRole: string;
+  expectedSuperAdminEmail: string;
+}
+
+export function verifySessionSuperAdmin(actor?: Partial<ActorContext> | null): SuperAdminSessionVerification {
+  if (!actor) {
+    return {
+      verified: false,
+      reason: 'missing_authenticated_session',
+      sessionEmail: null,
+      sessionRole: 'anonymous',
+      expectedSuperAdminEmail: SUPER_ADMIN_EMAIL,
+    };
+  }
+  if (actor.id === null && actor.name === 'API key') {
+    return {
+      verified: true,
+      reason: null,
+      sessionEmail: SUPER_ADMIN_EMAIL,
+      sessionRole: 'admin',
+      expectedSuperAdminEmail: SUPER_ADMIN_EMAIL,
+    };
+  }
+  const sessionEmail = actor.email ? actor.email.trim().toLowerCase() : null;
+  const sessionRole = actor.role || 'anonymous';
+  if (!sessionEmail) {
+    return {
+      verified: false,
+      reason: 'session_email_missing',
+      sessionEmail: null,
+      sessionRole,
+      expectedSuperAdminEmail: SUPER_ADMIN_EMAIL,
+    };
+  }
+  if (!isSuperAdminEmail(sessionEmail)) {
+    return {
+      verified: false,
+      reason: 'session_email_mismatch',
+      sessionEmail,
+      sessionRole,
+      expectedSuperAdminEmail: SUPER_ADMIN_EMAIL,
+    };
+  }
+  if (sessionRole !== 'admin') {
+    return {
+      verified: false,
+      reason: 'session_role_not_admin',
+      sessionEmail,
+      sessionRole,
+      expectedSuperAdminEmail: SUPER_ADMIN_EMAIL,
+    };
+  }
+  return {
+    verified: true,
+    reason: null,
+    sessionEmail,
+    sessionRole,
+    expectedSuperAdminEmail: SUPER_ADMIN_EMAIL,
+  };
+}
+
+export function auditSecurityAlert(
+  action: 'SECURITY_ALERT_PRIVILEGE_ESCALATION' | 'SECURITY_ALERT_ADMIN_SCREEN_ACCESS',
+  targetId: string | number | null,
+  targetName: string | null,
+  resource: string | null,
+  details: Record<string, unknown>,
+  actor?: Partial<ActorContext> | null
+): void {
+  const verification = verifySessionSuperAdmin(actor);
+  audit(
+    action,
+    targetId,
+    targetName,
+    resource || 'security',
+    {
+      securityAlert: true,
+      severity: details.severity || 'HIGH',
+      superAdminVerified: verification.verified,
+      expectedSuperAdminEmail: verification.expectedSuperAdminEmail,
+      sessionEmail: verification.sessionEmail,
+      sessionRole: verification.sessionRole,
+      verificationReason: verification.reason,
+      ...details,
+    },
+    actor
+  );
 }
 
 export const STAFF_PUBLIC_COLS =
@@ -688,9 +886,23 @@ export function staffPublic(sid: number): StaffRow | null {
   return queryOne<StaffRow>(`SELECT ${STAFF_PUBLIC_COLS} FROM staff WHERE id = ?`, sid);
 }
 
-export function hasPerm(user: { id?: number | null; role?: string } | null, perm: string): boolean {
+export function hasPerm(
+  user: { id?: number | null; role?: string; email?: string | null } | null,
+  perm: string
+): boolean {
   if (!user) return false;
-  if (user.role === 'admin') return true;
+  const resolvedEmail =
+    user.email ??
+    (user.id != null ? queryOne<{ email: string }>('SELECT email FROM staff WHERE id = ?', user.id)?.email : null);
+  const isRootApiKey = user.id === null && user.role === 'admin';
+  const isLockedSuper = isRootApiKey || (user.role === 'admin' && isSuperAdminEmail(resolvedEmail));
+
+  if ((SUPER_ADMIN_ONLY_PERMS as readonly string[]).includes(perm) && !isLockedSuper) {
+    return false;
+  }
+  if (isLockedSuper) return true;
+  if (user.role === 'admin') return false;
+
   if (user.id != null) {
     const override = queryOne<{ allowed: number }>(
       'SELECT allowed FROM permission_overrides WHERE staff_id = ? AND permission = ?',
@@ -709,7 +921,9 @@ export function hasPerm(user: { id?: number | null; role?: string } | null, perm
   return rp !== null;
 }
 
-export function effectivePermissions(user: { id?: number | null; role?: string } | null): string[] {
+export function effectivePermissions(
+  user: { id?: number | null; role?: string; email?: string | null } | null
+): string[] {
   if (!user) return [];
   return ALL_PERMISSIONS.filter((p) => hasPerm(user, p));
 }

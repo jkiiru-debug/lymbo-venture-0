@@ -4,8 +4,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cookieParser from 'cookie-parser';
+import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
 import type { NextFunction, Request, Response } from 'express';
+import { initializeSuperAdminDatabase } from './src/config/superAdminInit.ts';
 
 import {
   ALL_PERMISSIONS,
@@ -19,8 +21,10 @@ import {
   SESSION_MINUTES,
   STAFF_PUBLIC_COLS,
   SUPER_ADMIN_EMAIL,
+  SUPER_ADMIN_ONLY_PERMS,
   VALID_ROLES,
   audit,
+  auditSecurityAlert,
   authenticateRequest,
   buildFrontendUserPayload,
   currentPrice,
@@ -46,6 +50,7 @@ import {
   syncInvoices,
   todayStr,
   verifyPassword,
+  verifySessionSuperAdmin,
 } from './src/db/lymboSqlite.ts';
 import type { ActorContext, StaffRow } from './src/db/lymboSqlite.ts';
 
@@ -54,8 +59,8 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Initialize SQLite master database immediately on boot
-getDb();
+// Initialize SQLite master database and enforce locked Super-Admin policy on boot
+initializeSuperAdminDatabase({ enforceLockedCredentials: true });
 
 const app = express();
 
@@ -89,6 +94,7 @@ app.use(cookieParser());
 app.use(express.json({ limit: '10mb' }));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
   res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
@@ -98,6 +104,14 @@ app.use((req, res, next) => {
     return;
   }
   next();
+});
+
+const authRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many authentication requests from this IP. Please try again shortly.' },
 });
 
 function getClientMeta(req: Request): { ip: string; ua: string } {
@@ -139,6 +153,26 @@ function requirePerm(perm: string) {
     }
     req.actor = actor;
     if (perm && !hasPerm(actor, perm)) {
+      const isAdminConfigPerm =
+        perm.startsWith('staff:') ||
+        perm.startsWith('audit:') ||
+        perm.startsWith('backup:') ||
+        perm.startsWith('settings:');
+      if (isAdminConfigPerm) {
+        auditSecurityAlert(
+          'SECURITY_ALERT_PRIVILEGE_ESCALATION',
+          actor.id ?? null,
+          req.originalUrl,
+          'security',
+          {
+            severity: 'HIGH',
+            requiredPermission: perm,
+            endpoint: req.originalUrl,
+            method: req.method,
+          },
+          actor
+        );
+      }
       res.status(403).json({ error: `Forbidden: requires ${perm}` });
       return;
     }
@@ -153,17 +187,23 @@ function requireSuperAdmin(req: AuthedRequest, res: Response, next: NextFunction
     return;
   }
   req.actor = actor;
-  if (!isSuperAdminActor(actor)) {
-    audit(
-      'SUPER_ADMIN_RIGHTS_REQUIRED',
-      null,
+  const verification = verifySessionSuperAdmin(actor);
+  if (!verification.verified || !isSuperAdminActor(actor)) {
+    auditSecurityAlert(
+      'SECURITY_ALERT_PRIVILEGE_ESCALATION',
+      actor.id ?? null,
       req.originalUrl,
       'security',
-      { attemptedBy: actor.email || actor.name, role: actor.role },
+      {
+        severity: 'CRITICAL',
+        endpoint: req.originalUrl,
+        method: req.method,
+        reason: verification.reason || 'non_super_admin_session',
+      },
       actor
     );
     res.status(403).json({
-      error: `Forbidden: super-admin rights and audit governance are reserved exclusively for ${SUPER_ADMIN_EMAIL}`,
+      error: `Security Alert: super-admin rights and audit governance are locked exclusively to ${SUPER_ADMIN_EMAIL}`,
     });
     return;
   }
@@ -449,7 +489,7 @@ app.post('/api/public/tickets', (req, res) => {
 // ============================================================================
 // AUTHENTICATION & STAFF REGISTRATION / VERIFICATION
 // ============================================================================
-app.post('/api/staff/register', (req, res) => {
+app.post('/api/staff/register', authRateLimiter, (req, res) => {
   try {
     const { full_name, email, password, requested_position = 'sales_officer', department } = req.body || {};
     const cleanName = String(full_name || '').trim();
@@ -522,7 +562,7 @@ app.post('/api/staff/register', (req, res) => {
   }
 });
 
-app.post('/api/staff/verify', (req, res) => {
+app.post('/api/staff/verify', authRateLimiter, (req, res) => {
   try {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const code = String(req.body?.code || '').trim();
@@ -577,7 +617,7 @@ app.post('/api/staff/verify', (req, res) => {
   }
 });
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', authRateLimiter, (req, res) => {
   try {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
@@ -781,6 +821,99 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthedRequest, res) => 
   }
 });
 
+app.get('/api/security/session-verify', (req, res) => {
+  try {
+    const actor = resolveActor(req);
+    const verification = verifySessionSuperAdmin(actor);
+    const screen = typeof req.query.screen === 'string' ? req.query.screen.trim().slice(0, 100) : null;
+
+    if (actor && !verification.verified && screen) {
+      auditSecurityAlert(
+        'SECURITY_ALERT_ADMIN_SCREEN_ACCESS',
+        actor.id ?? null,
+        screen,
+        'security',
+        {
+          severity: ['audit', 'backups', 'outbox', 'staff'].includes(screen.toLowerCase()) ? 'HIGH' : 'MEDIUM',
+          attemptedScreen: screen,
+        },
+        actor
+      );
+    }
+
+    res.json({
+      authenticated: Boolean(actor),
+      superAdminVerified: verification.verified,
+      expectedSuperAdminEmail: verification.expectedSuperAdminEmail,
+      sessionEmail: verification.sessionEmail,
+      sessionRole: verification.sessionRole,
+      reason: verification.reason,
+    });
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
+app.post('/api/security/audit-alert', (req, res) => {
+  try {
+    const meta = getClientMeta(req);
+    const resolved = resolveActor(req);
+    const actor: ActorContext = resolved || {
+      id: null,
+      name: 'Unauthenticated Visitor',
+      role: 'anonymous',
+      ip: meta.ip,
+      ua: meta.ua,
+    };
+
+    const verification = verifySessionSuperAdmin(resolved);
+    if (verification.verified) {
+      res.json({
+        alertLogged: false,
+        superAdminVerified: true,
+        expectedSuperAdminEmail: verification.expectedSuperAdminEmail,
+      });
+      return;
+    }
+
+    const attemptedScreen = String(req.body?.attemptedScreen || 'unknown').trim().slice(0, 120);
+    const requiredPermission = req.body?.requiredPermission ? String(req.body.requiredPermission).trim().slice(0, 80) : null;
+    const alertType = req.body?.type === 'privilege_escalation' ? 'privilege_escalation' : 'admin_screen_access';
+    const reason = req.body?.reason ? String(req.body.reason).trim().slice(0, 160) : verification.reason;
+
+    const action =
+      alertType === 'privilege_escalation'
+        ? 'SECURITY_ALERT_PRIVILEGE_ESCALATION'
+        : 'SECURITY_ALERT_ADMIN_SCREEN_ACCESS';
+
+    auditSecurityAlert(
+      action,
+      actor.id ?? null,
+      attemptedScreen,
+      'security',
+      {
+        severity: alertType === 'privilege_escalation' ? 'CRITICAL' : 'HIGH',
+        attemptedScreen,
+        requiredPermission,
+        alertType,
+        reason,
+      },
+      actor
+    );
+
+    res.status(201).json({
+      alertLogged: true,
+      superAdminVerified: false,
+      action,
+      expectedSuperAdminEmail: verification.expectedSuperAdminEmail,
+      sessionEmail: verification.sessionEmail,
+      sessionRole: verification.sessionRole,
+    });
+  } catch (err) {
+    handleSqliteError(res, err);
+  }
+});
+
 // ============================================================================
 // STAFF MANAGEMENT & APPROVAL GOVERNANCE
 // ============================================================================
@@ -816,11 +949,26 @@ app.post('/api/staff', requirePerm('staff:edit'), (req: AuthedRequest, res) => {
       return;
     }
     if (role === 'admin' && !isSuperAdminEmail(cleanEmail)) {
-      audit('SUPER_ADMIN_RIGHTS_REQUIRED', null, cleanEmail, 'staff', { attemptedRole: 'admin' }, req.actor);
+      auditSecurityAlert(
+        'SECURITY_ALERT_PRIVILEGE_ESCALATION',
+        req.actor?.id ?? null,
+        cleanEmail,
+        'staff',
+        { severity: 'CRITICAL', attemptedRole: 'admin', endpoint: 'POST /api/staff' },
+        req.actor
+      );
       res.status(403).json({ error: `The super-admin role is reserved exclusively for ${SUPER_ADMIN_EMAIL}` });
       return;
     }
     if (role === 'admin' && !isSuperAdminActor(req.actor)) {
+      auditSecurityAlert(
+        'SECURITY_ALERT_PRIVILEGE_ESCALATION',
+        req.actor?.id ?? null,
+        cleanEmail,
+        'staff',
+        { severity: 'CRITICAL', attemptedRole: 'admin', endpoint: 'POST /api/staff' },
+        req.actor
+      );
       res.status(403).json({ error: `Only the Super-Admin (${SUPER_ADMIN_EMAIL}) can manage admin access` });
       return;
     }
@@ -869,7 +1017,7 @@ app.get('/api/staff/:id', requirePerm('staff:read'), (req, res) => {
     res.json({
       ...u,
       permission_overrides: overrides,
-      permissions: effectivePermissions({ id: sid, role: u.role }),
+      permissions: effectivePermissions({ id: sid, role: u.role, email: u.email }),
     });
   } catch (err) {
     handleSqliteError(res, err);
@@ -885,7 +1033,14 @@ app.put('/api/staff/:id', requirePerm('staff:edit'), (req: AuthedRequest, res) =
       return;
     }
     if (isSuperAdminEmail(u.email) && !isSuperAdminActor(req.actor)) {
-      audit('SUPER_ADMIN_PROTECTION_BLOCKED', sid, u.email, 'staff', { endpoint: 'PUT /api/staff/:id' }, req.actor);
+      auditSecurityAlert(
+        'SECURITY_ALERT_PRIVILEGE_ESCALATION',
+        sid,
+        u.email,
+        'staff',
+        { severity: 'CRITICAL', endpoint: 'PUT /api/staff/:id' },
+        req.actor
+      );
       res.status(403).json({ error: 'Cannot modify the protected Super-Admin account' });
       return;
     }
@@ -906,10 +1061,20 @@ app.put('/api/staff/:id', requirePerm('staff:edit'), (req: AuthedRequest, res) =
         res.status(403).json({ error: 'Super-Admin permissions cannot be overridden' });
         return;
       }
-      const superOnlyPerms = ['audit:read', 'audit:export', 'backup:manage', 'settings:manage'];
-      if (Object.entries(overrides).some(([perm, allowed]) => Boolean(allowed) && superOnlyPerms.includes(perm))) {
-        audit('SUPER_ADMIN_RIGHTS_REQUIRED', sid, u.email, 'staff', { attemptedOverrides: overrides }, req.actor);
-        res.status(403).json({ error: `Super-admin audit/backup/outbox permissions are reserved for ${SUPER_ADMIN_EMAIL}` });
+      if (
+        Object.entries(overrides).some(
+          ([perm, allowed]) => Boolean(allowed) && (SUPER_ADMIN_ONLY_PERMS as readonly string[]).includes(perm)
+        )
+      ) {
+        auditSecurityAlert(
+          'SECURITY_ALERT_PRIVILEGE_ESCALATION',
+          sid,
+          u.email,
+          'staff',
+          { severity: 'CRITICAL', attemptedOverrides: overrides, endpoint: 'PUT /api/staff/:id' },
+          req.actor
+        );
+        res.status(403).json({ error: `Super-admin system rights are reserved exclusively for ${SUPER_ADMIN_EMAIL}` });
         return;
       }
       execRun('DELETE FROM permission_overrides WHERE staff_id = ?', sid);
@@ -952,11 +1117,26 @@ function approveStaffHandler(req: AuthedRequest, res: Response): void {
       return;
     }
     if (role === 'admin' && !isSuperAdminEmail(u.email)) {
-      audit('SUPER_ADMIN_RIGHTS_REQUIRED', sid, u.email, 'staff', { attemptedRole: 'admin' }, req.actor);
+      auditSecurityAlert(
+        'SECURITY_ALERT_PRIVILEGE_ESCALATION',
+        sid,
+        u.email,
+        'staff',
+        { severity: 'CRITICAL', attemptedRole: 'admin', endpoint: 'POST /api/staff/:id/approve' },
+        req.actor
+      );
       res.status(403).json({ error: `The super-admin role is reserved exclusively for ${SUPER_ADMIN_EMAIL}` });
       return;
     }
     if (role === 'admin' && !isSuperAdminActor(req.actor)) {
+      auditSecurityAlert(
+        'SECURITY_ALERT_PRIVILEGE_ESCALATION',
+        sid,
+        u.email,
+        'staff',
+        { severity: 'CRITICAL', attemptedRole: 'admin', endpoint: 'POST /api/staff/:id/approve' },
+        req.actor
+      );
       res.status(403).json({ error: `Only the Super-Admin (${SUPER_ADMIN_EMAIL}) can grant admin role` });
       return;
     }
@@ -991,7 +1171,14 @@ function rejectStaffHandler(req: AuthedRequest, res: Response): void {
       return;
     }
     if (isSuperAdminEmail(u.email)) {
-      audit('SUPER_ADMIN_PROTECTION_BLOCKED', sid, u.email, 'staff', { endpoint: 'reject' }, req.actor);
+      auditSecurityAlert(
+        'SECURITY_ALERT_PRIVILEGE_ESCALATION',
+        sid,
+        u.email,
+        'staff',
+        { severity: 'CRITICAL', endpoint: 'POST /api/staff/:id/reject' },
+        req.actor
+      );
       res.status(403).json({ error: 'The protected Super-Admin account cannot be rejected' });
       return;
     }
@@ -1034,7 +1221,14 @@ app.put('/api/staff/:id/role', requirePerm('staff:edit'), (req: AuthedRequest, r
       return;
     }
     if (isSuperAdminEmail(u.email)) {
-      audit('SUPER_ADMIN_PROTECTION_BLOCKED', sid, u.email, 'staff', { endpoint: 'PUT /api/staff/:id/role' }, req.actor);
+      auditSecurityAlert(
+        'SECURITY_ALERT_PRIVILEGE_ESCALATION',
+        sid,
+        u.email,
+        'staff',
+        { severity: 'CRITICAL', endpoint: 'PUT /api/staff/:id/role' },
+        req.actor
+      );
       res.status(403).json({ error: 'The protected Super-Admin account role cannot be modified or demoted' });
       return;
     }
@@ -1044,7 +1238,14 @@ app.put('/api/staff/:id/role', requirePerm('staff:edit'), (req: AuthedRequest, r
       return;
     }
     if (role === 'admin' || u.role === 'admin') {
-      audit('SUPER_ADMIN_RIGHTS_REQUIRED', sid, u.email, 'staff', { attemptedRole: role }, req.actor);
+      auditSecurityAlert(
+        'SECURITY_ALERT_PRIVILEGE_ESCALATION',
+        sid,
+        u.email,
+        'staff',
+        { severity: 'CRITICAL', attemptedRole: role, endpoint: 'PUT /api/staff/:id/role' },
+        req.actor
+      );
       res.status(403).json({ error: `Super-admin rights are reserved exclusively for ${SUPER_ADMIN_EMAIL}` });
       return;
     }
@@ -1070,7 +1271,14 @@ app.put('/api/staff/:id/status', requirePerm('staff:edit'), (req: AuthedRequest,
       return;
     }
     if (isSuperAdminEmail(u.email)) {
-      audit('SUPER_ADMIN_PROTECTION_BLOCKED', sid, u.email, 'staff', { endpoint: 'PUT /api/staff/:id/status' }, req.actor);
+      auditSecurityAlert(
+        'SECURITY_ALERT_PRIVILEGE_ESCALATION',
+        sid,
+        u.email,
+        'staff',
+        { severity: 'CRITICAL', endpoint: 'PUT /api/staff/:id/status' },
+        req.actor
+      );
       res.status(403).json({ error: 'The protected Super-Admin account cannot be suspended' });
       return;
     }
@@ -1099,7 +1307,14 @@ app.put('/api/staff/:id/password', requirePerm('staff:edit'), (req: AuthedReques
       return;
     }
     if (isSuperAdminEmail(u.email) && !isSuperAdminActor(req.actor)) {
-      audit('SUPER_ADMIN_PROTECTION_BLOCKED', sid, u.email, 'staff', { endpoint: 'PUT /api/staff/:id/password' }, req.actor);
+      auditSecurityAlert(
+        'SECURITY_ALERT_PRIVILEGE_ESCALATION',
+        sid,
+        u.email,
+        'staff',
+        { severity: 'CRITICAL', endpoint: 'PUT /api/staff/:id/password' },
+        req.actor
+      );
       res.status(403).json({ error: 'Only the Super-Admin can update the Super-Admin password' });
       return;
     }

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Banknote,
@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import lymboLogoUrl from '../../assets/images/lymbo_logo.svg';
-import { AwaitingApprovalView, RoleGuard, useRoleGuard } from '../RoleGuard';
+import { AwaitingApprovalView, RoleGuard, reportSecurityAlert, useRoleGuard } from '../RoleGuard';
 import { OrdersTabPanel } from './OrdersTabPanel';
 import { DispatchTabPanel } from './DispatchTabPanel';
 import { AccountsTabPanel } from './AccountsTabPanel';
@@ -52,6 +52,7 @@ export interface AdminPortalProps {
 export const AdminPortal: React.FC<AdminPortalProps> = ({ onBackToStore, onOpenAuth }) => {
   const { user, isLoading, isAuthenticated, allowedTabs, refetchUser, logout } = useRoleGuard();
   const [activeTab, setActiveTab] = useState<string>('orders');
+  const unapprovedAlertSentRef = useRef<string | null>(null);
 
   // Change password dialog state
   const [showPwModal, setShowPwModal] = useState(false);
@@ -59,23 +60,52 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onBackToStore, onOpenA
   const [newPw, setNewPw] = useState('');
   const [pwMsg, setPwMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Sync active tab to user's authorized defaultTab when permissions load/change
+  // Sync active tab to URL ?tab= or user's authorized defaultTab; allow RoleGuard to trap & log unauthorized direct tab access
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const requestedTab = params.get('tab');
+    if (requestedTab && ALL_TABS.some((t) => t.id === requestedTab)) {
+      setActiveTab(requestedTab);
+      return;
+    }
     if (user?.allowedTabs && user.allowedTabs.length > 0) {
       if (!user.allowedTabs.includes(activeTab)) {
         setActiveTab(user.defaultTab || user.allowedTabs[0]);
       }
     }
-  }, [user, activeTab]);
+  }, [user]);
+
+  useEffect(() => {
+    if (!isLoading && isAuthenticated && user && (!user.isApproved || user.status !== 'active')) {
+      const key = `${user.id}:${user.status}`;
+      if (unapprovedAlertSentRef.current !== key) {
+        unapprovedAlertSentRef.current = key;
+        void reportSecurityAlert({
+          attemptedScreen: '/admin',
+          type: 'admin_screen_access',
+          reason: `unapproved_account_${user.status}`,
+        });
+      }
+    }
+  }, [isLoading, isAuthenticated, user]);
 
   useEffect(() => {
     (window as any).switchAdminTab = (tabId: string) => {
+      if (user && !allowedTabs.includes(tabId)) {
+        void reportSecurityAlert({
+          attemptedScreen: tabId,
+          type: ['audit', 'backups', 'outbox', 'staff'].includes(tabId)
+            ? 'privilege_escalation'
+            : 'admin_screen_access',
+          reason: 'direct_tab_switch_attempt',
+        });
+      }
       setActiveTab(tabId);
     };
     return () => {
       delete (window as any).switchAdminTab;
     };
-  }, []);
+  }, [user, allowedTabs]);
 
   const visibleTabs = ALL_TABS.filter((t) => allowedTabs.includes(t.id));
 

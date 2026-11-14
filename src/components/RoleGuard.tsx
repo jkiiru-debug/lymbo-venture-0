@@ -1,6 +1,32 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef, ReactNode } from 'react';
 import { ShieldAlert, Lock, Clock, AlertTriangle, ArrowRight, RefreshCw } from 'lucide-react';
 import { getStoredToken, setStoredToken } from '../utils/lymboApi';
+
+export const SUPER_ADMIN_LOCKED_EMAIL = 'jkiiru8251@gmail.com';
+const SUPER_ADMIN_SCREEN_TABS = ['audit', 'backups', 'outbox', 'staff'];
+
+export async function reportSecurityAlert(payload: {
+  attemptedScreen: string;
+  requiredPermission?: string;
+  type?: 'privilege_escalation' | 'admin_screen_access';
+  reason?: string;
+}): Promise<void> {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const token = getStoredToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    await fetch('/api/security/audit-alert', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // non-blocking telemetry
+  }
+}
 
 export interface StaffPermissions {
   canManageOrders?: boolean;
@@ -307,19 +333,51 @@ export const RoleGuard: React.FC<RoleGuardProps> = ({
   children,
 }) => {
   const { user, isLoading, isAuthenticated, isTabAuthorized, refetchUser } = useContext(RoleGuardContext);
+  const reportedKeyRef = useRef<string | null>(null);
 
   const authorized = isTabAuthorized(tab, requiredPermission);
+  const isSuperAdminEmailMatch =
+    Boolean(user?.email && user.email.trim().toLowerCase() === SUPER_ADMIN_LOCKED_EMAIL && user.role === 'admin');
+  const isSuperAdminConfigTab = SUPER_ADMIN_SCREEN_TABS.includes(tab);
 
   useEffect(() => {
-    if (!isLoading && !authorized && onUnauthorized) {
+    if (!isLoading && !authorized) {
       const reason = !isAuthenticated
         ? 'unauthenticated'
         : !user?.isApproved
         ? 'pending_approval'
+        : !isSuperAdminEmailMatch && ['audit', 'backups', 'outbox'].includes(tab)
+        ? 'super_admin_email_mismatch'
         : 'role_restricted';
-      onUnauthorized(reason);
+
+      if (onUnauthorized) {
+        onUnauthorized(reason);
+      }
+
+      if (isAuthenticated && user) {
+        const alertKey = `${user.id}:${tab}:${reason}`;
+        if (reportedKeyRef.current !== alertKey) {
+          reportedKeyRef.current = alertKey;
+          void reportSecurityAlert({
+            attemptedScreen: tab,
+            requiredPermission: requiredPermission || TAB_PERMISSION_MATRIX[tab],
+            type: isSuperAdminConfigTab ? 'privilege_escalation' : 'admin_screen_access',
+            reason,
+          });
+        }
+      }
     }
-  }, [isLoading, authorized, isAuthenticated, user, onUnauthorized]);
+  }, [
+    isLoading,
+    authorized,
+    isAuthenticated,
+    user,
+    tab,
+    requiredPermission,
+    isSuperAdminEmailMatch,
+    isSuperAdminConfigTab,
+    onUnauthorized,
+  ]);
 
   if (isLoading) {
     return (
@@ -382,10 +440,16 @@ export const RoleGuard: React.FC<RoleGuardProps> = ({
       <div className="inline-flex p-3 bg-rose-100 rounded-full text-rose-700 mb-3">
         <ShieldAlert className="w-7 h-7" />
       </div>
-      <h3 className="text-lg font-bold text-rose-950 mb-1">Access Restricted by Role Policy</h3>
+      <h3 className="text-lg font-bold text-rose-950 mb-1">
+        {isSuperAdminConfigTab ? 'Security Alert: Super-Admin Configuration Restricted' : 'Access Restricted by Role Policy'}
+      </h3>
       <p className="text-sm text-rose-900 max-w-lg mx-auto mb-4 leading-relaxed">
-        Your assigned role (<strong>{user.role.replace('_', ' ')}</strong>) is not authorized for the{' '}
-        <strong>{tab.toUpperCase()}</strong> module under least-privilege RBAC.
+        Your signed-in session (<strong>{user.email}</strong> · <strong>{user.role.replace('_', ' ')}</strong>) is not
+        authorized for the <strong>{tab.toUpperCase()}</strong> module.
+        {['audit', 'backups', 'outbox'].includes(tab) && (
+          <> Access to system configuration screens is locked exclusively to <strong>{SUPER_ADMIN_LOCKED_EMAIL}</strong>.</>
+        )}{' '}
+        This attempt has been flagged in the security audit trail.
       </p>
 
       <div className="bg-white border border-rose-200 rounded-lg p-3 max-w-md mx-auto text-left text-xs mb-5">

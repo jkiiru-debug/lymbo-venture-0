@@ -8,6 +8,7 @@
     "build": "vite build",
     "start": "node server.ts",
     "preview": "vite preview",
+    "init:admin": "tsx src/config/superAdminInit.ts",
     "migrate:admin": "tsx scripts/migrate_super_admin.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
