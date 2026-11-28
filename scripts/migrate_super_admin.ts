@@ -12,7 +12,7 @@ import {
  * Transitions from default settings (legacy admin@lymbo.local / lymboventures0@gmail.com
  * accounts, delegated audit/admin permissions, uninitialized audit trail) and locks
  * super-admin privileges, audit trail access, and elevated system rights exclusively
- * to jkiiru8251@gmail.com with password '20@Kiiru00'.
+ * to jkiiru8251@gmail.com using LYMBO_ADMIN_PASSWORD (or preserving an existing scrypt hash).
  */
 try {
   // Capture pre-migration baseline of default/legacy state if the staff table already exists

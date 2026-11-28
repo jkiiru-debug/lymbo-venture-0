@@ -116,7 +116,6 @@ export interface EmailLogRecord extends EmailLogTableRow {
 }
 
 export const SUPER_ADMIN_EMAIL = 'jkiiru8251@gmail.com';
-export const SUPER_ADMIN_DEFAULT_PASSWORD = '20@Kiiru00';
 export const SUPER_ADMIN_ONLY_PERMS = [
   'audit:read',
   'audit:export',
@@ -819,23 +818,26 @@ function setupDatabase(db: DatabaseSync): void {
   const hasStaff = db.prepare('SELECT 1 AS x FROM staff LIMIT 1').get();
   if (!hasStaff && LOAD_DEMO) {
     const stamp = nowStr();
+    const configuredSeedPassword = (process.env.LYMBO_SEED_STAFF_PASSWORD || '').trim();
     const demoStaff = [
-      { name: 'Operations Manager', email: 'manager@lymbo.local', role: 'manager', pw: 'LymboStaff@2026' },
-      { name: 'Wairimu Njeri', email: 'sales@lymbo.local', role: 'sales_officer', pw: 'LymboStaff@2026' },
-      { name: 'Amina Ali Hassan', email: 'dispatch@lymbo.local', role: 'dispatch_officer', pw: 'LymboStaff@2026' },
-      { name: 'Kennedy Omondi', email: 'accounts@lymbo.local', role: 'accounts_officer', pw: 'LymboStaff@2026' },
-      { name: 'Salma Swaleh', email: 'support@lymbo.local', role: 'customer_support', pw: 'LymboStaff@2026' },
+      { name: 'Operations Manager', email: 'manager@lymbo.local', role: 'manager' as const },
+      { name: 'Wairimu Njeri', email: 'sales@lymbo.local', role: 'sales_officer' as const },
+      { name: 'Amina Ali Hassan', email: 'dispatch@lymbo.local', role: 'dispatch_officer' as const },
+      { name: 'Kennedy Omondi', email: 'accounts@lymbo.local', role: 'accounts_officer' as const },
+      { name: 'Salma Swaleh', email: 'support@lymbo.local', role: 'customer_support' as const },
     ];
     for (const s of demoStaff) {
+      const seedPw = configuredSeedPassword || crypto.randomBytes(24).toString('base64url');
       db.prepare(
         `INSERT INTO staff (full_name, email, password_hash, role, requested_position, department, status, verified_at, approved_at, approved_by)
          VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, 'System')`
-      ).run(s.name, s.email, hashPassword(s.pw), s.role, s.role, DEPARTMENT_FOR_ROLE[s.role], stamp, stamp);
+      ).run(s.name, s.email, hashPassword(seedPw), s.role, s.role, DEPARTMENT_FOR_ROLE[s.role], stamp, stamp);
     }
+    const applicantPw = configuredSeedPassword || crypto.randomBytes(24).toString('base64url');
     db.prepare(
       `INSERT INTO staff (full_name, email, password_hash, role, requested_position, department, status, verified_at)
        VALUES (?, ?, ?, 'unassigned', 'sales_officer', ?, 'pending_approval', ?)`
-    ).run('Brian Mwangi', 'brian.mwangi@mombasacoast.co.ke', hashPassword('LymboApplicant@2026'), DEPARTMENT_FOR_ROLE.sales_officer, stamp);
+    ).run('Brian Mwangi', 'brian.mwangi@mombasacoast.co.ke', hashPassword(applicantPw), DEPARTMENT_FOR_ROLE.sales_officer, stamp);
   }
 
   // Ensure customer authentication & notification preference columns/tables exist on pre-existing databases
@@ -1299,10 +1301,12 @@ function setupDatabase(db: DatabaseSync): void {
       .prepare("SELECT id, phone FROM customers WHERE phone = '+254722883311' OR LOWER(name) LIKE '%fatma hassan%' LIMIT 1")
       .get() as { id: number; phone: string } | undefined;
     if (fatma) {
+      const demoCustomerPass =
+        process.env.LYMBO_DEMO_CUSTOMER_PASSWORD?.trim() || crypto.randomBytes(24).toString('base64url');
       db.prepare(
         `INSERT OR IGNORE INTO customer_accounts (customer_id, email, phone, password_hash, referral_code, referral_bonus_points)
          VALUES (?, ?, ?, ?, 'LYMBO-FATMA26', 150)`
-      ).run(fatma.id, 'fatma@coastal.ke', fatma.phone || '+254722883311', hashPassword('LymboCustomer@2026'));
+      ).run(fatma.id, 'fatma@coastal.ke', fatma.phone || '+254722883311', hashPassword(demoCustomerPass));
     }
   }
 
@@ -1417,7 +1421,7 @@ END;
 
 export function migrateSuperAdmin(
   dbArg?: DatabaseSync,
-  options?: { enforceLockedCredentials?: boolean }
+  _options?: { enforceLockedCredentials?: boolean }
 ): {
   superAdminEmail: string;
   removedLegacyEmails: string[];
@@ -1430,11 +1434,6 @@ export function migrateSuperAdmin(
   const db = dbArg || getDb();
   const superEmail = SUPER_ADMIN_EMAIL;
   const envAdminPassword = (process.env.LYMBO_ADMIN_PASSWORD || '').trim();
-  const superPassword = envAdminPassword
-    ? envAdminPassword
-    : options?.enforceLockedCredentials
-      ? SUPER_ADMIN_DEFAULT_PASSWORD
-      : SUPER_ADMIN_DEFAULT_PASSWORD;
   const superName = process.env.LYMBO_ADMIN_NAME || 'Lymbo Super Administrator';
   const stamp = nowStr();
 
@@ -1468,45 +1467,63 @@ export function migrateSuperAdmin(
   let action: 'created' | 'updated' | 'verified' = 'verified';
 
   if (!existingSuper) {
+    if (!envAdminPassword) {
+      throw new Error(
+        'Missing required environment variable LYMBO_ADMIN_PASSWORD when creating the initial super-admin account.'
+      );
+    }
+    const initialHash = hashPassword(envAdminPassword);
     const res = db
       .prepare(
         `INSERT INTO staff (full_name, email, password_hash, role, requested_position, department, status, verified_at, approved_at, approved_by)
          VALUES (?, ?, ?, 'admin', 'admin', ?, 'active', ?, ?, 'System (Super-Admin Migration)')`
       )
-      .run(superName, superEmail, hashPassword(superPassword), DEPARTMENT_FOR_ROLE.admin, stamp, stamp);
+      .run(superName, superEmail, initialHash, DEPARTMENT_FOR_ROLE.admin, stamp, stamp);
     existingSuper = {
       id: Number(res.lastInsertRowid),
       email: superEmail,
       role: 'admin',
       status: 'active',
-      password_hash: '',
+      password_hash: initialHash,
     };
     action = 'created';
-  } else if (
-    existingSuper.role !== 'admin' ||
-    existingSuper.status !== 'active' ||
-    !verifyPassword(superPassword, existingSuper.password_hash)
-  ) {
-    db.prepare(
-      `UPDATE staff
-       SET full_name = COALESCE(NULLIF(full_name, ''), ?),
-           email = ?,
-           password_hash = ?,
-           role = 'admin',
-           requested_position = 'admin',
-           department = ?,
-           status = 'active',
-           verified_at = COALESCE(verified_at, ?),
-           approved_at = COALESCE(approved_at, ?),
-           approved_by = COALESCE(approved_by, 'System (Super-Admin Migration)'),
-           verification_code = NULL,
-           verification_expires_at = NULL,
-           rejection_reason = NULL,
-           failed_logins = 0,
-           locked_until = NULL
-       WHERE id = ?`
-    ).run(superName, superEmail, hashPassword(superPassword), DEPARTMENT_FOR_ROLE.admin, stamp, stamp, existingSuper.id);
-    action = 'updated';
+  } else {
+    const hasValidHash = Boolean(existingSuper.password_hash && existingSuper.password_hash.startsWith('scrypt$'));
+    const needsPasswordRotation = envAdminPassword
+      ? !verifyPassword(envAdminPassword, existingSuper.password_hash)
+      : !hasValidHash;
+    const needsRoleFix = existingSuper.role !== 'admin' || existingSuper.status !== 'active';
+
+    if (needsRoleFix || needsPasswordRotation) {
+      if (needsPasswordRotation && !envAdminPassword) {
+        throw new Error(
+          'Missing required environment variable LYMBO_ADMIN_PASSWORD to initialize or repair super-admin credentials.'
+        );
+      }
+      const nextHash = needsPasswordRotation
+        ? hashPassword(envAdminPassword)
+        : existingSuper.password_hash;
+      db.prepare(
+        `UPDATE staff
+         SET full_name = COALESCE(NULLIF(full_name, ''), ?),
+             email = ?,
+             password_hash = ?,
+             role = 'admin',
+             requested_position = 'admin',
+             department = ?,
+             status = 'active',
+             verified_at = COALESCE(verified_at, ?),
+             approved_at = COALESCE(approved_at, ?),
+             approved_by = COALESCE(approved_by, 'System (Super-Admin Migration)'),
+             verification_code = NULL,
+             verification_expires_at = NULL,
+             rejection_reason = NULL,
+             failed_logins = 0,
+             locked_until = NULL
+         WHERE id = ?`
+      ).run(superName, superEmail, nextHash, DEPARTMENT_FOR_ROLE.admin, stamp, stamp, existingSuper.id);
+      action = 'updated';
+    }
   }
 
   // Remove any negative or custom permission overrides on the Super-Admin account
@@ -2590,7 +2607,7 @@ export function ensureCompanyEmailStaffAccount(dbArg?: DatabaseSync, stampArg?: 
 
 export function getEmailSettingsPublic(dbArg?: DatabaseSync): EmailSettingsPublic {
   const db = dbArg || getDb();
-  const row = db.prepare('SELECT * FROM email_settings WHERE id = 1').get() as EmailSettingsRow | undefined;
+  const row = db.prepare('SELECT * FROM email_settings WHERE id = 1').get() as unknown as EmailSettingsRow | undefined;
   const envPass = (process.env.GMAIL_APP_PASSWORD || process.env.SMTP_PASS || '').replace(/\s+/g, '').trim();
   if (!row) {
     return {
@@ -2638,7 +2655,7 @@ export function getEffectiveSmtpRuntimeConfig(dbArg?: DatabaseSync): {
   lastVerifyError: string | null;
 } {
   const db = dbArg || getDb();
-  const row = db.prepare('SELECT * FROM email_settings WHERE id = 1').get() as EmailSettingsRow | undefined;
+  const row = db.prepare('SELECT * FROM email_settings WHERE id = 1').get() as unknown as EmailSettingsRow | undefined;
 
   const senderEmail = row?.sender_email?.trim() || DEFAULT_SENDER_EMAIL;
   const senderName = row?.sender_name?.trim() || DEFAULT_SENDER_NAME;
@@ -2681,7 +2698,7 @@ export function saveEmailSettingsConfig(params: {
   updatedBy: string;
 }): EmailSettingsPublic {
   const db = getDb();
-  const current = db.prepare('SELECT * FROM email_settings WHERE id = 1').get() as EmailSettingsRow | undefined;
+  const current = db.prepare('SELECT * FROM email_settings WHERE id = 1').get() as unknown as EmailSettingsRow | undefined;
   const cleanPass = params.smtpPass !== undefined ? params.smtpPass.replace(/\s+/g, '').trim() : '';
   const encryptedPass = cleanPass ? encryptEmailSecret(db, cleanPass) : current?.smtp_pass_enc ?? null;
   const smtpUser = (params.smtpUser || current?.smtp_user || DEFAULT_SENDER_EMAIL).trim();
@@ -2776,7 +2793,7 @@ export function getDailySummarySettings(): DailySummarySettingsPublic {
   const db = getDb();
   const row = db
     .prepare('SELECT * FROM daily_summary_settings WHERE id = 1')
-    .get() as DailySummarySettingsRow | undefined;
+    .get() as unknown as DailySummarySettingsRow | undefined;
   return formatDailySummarySettings(row);
 }
 

@@ -224,8 +224,15 @@ export function generateBackupCodes(): string[] {
 // Default Seed Data
 function getSeedData(): StoreData {
   const adminEmail = (process.env.ADMIN_EMAIL || 'lymboventures0@gmail.com').toLowerCase();
-  const initialPassword = process.env.ADMIN_INITIAL_PASSWORD || '20lymboventures@26';
-  const sharedStaffPassword = '20lymboventures@26';
+  const initialPassword = process.env.ADMIN_INITIAL_PASSWORD?.trim();
+  const sharedStaffPassword = process.env.LYMBO_SEED_STAFF_PASSWORD?.trim();
+
+  if (!initialPassword) {
+    throw new Error('Missing required environment variable ADMIN_INITIAL_PASSWORD for initial store bootstrap.');
+  }
+  if (!sharedStaffPassword) {
+    throw new Error('Missing required environment variable LYMBO_SEED_STAFF_PASSWORD for initial store bootstrap.');
+  }
 
   const adminHash = bcrypt.hashSync(initialPassword, 12);
   const staffHash = bcrypt.hashSync(sharedStaffPassword, 12);
@@ -248,7 +255,7 @@ function getSeedData(): StoreData {
         consentGiven: true,
         mfaRequired: true,
         mfaSecret: generateBase32Secret(),
-        mfaBackupCodes: ['3708-3009', '2218-9343', '1167-6189', '4317-9645', '9053-3505'],
+        mfaBackupCodes: generateBackupCodes(),
         createdAt: now,
         notes: 'Primary System Administrator with root infrastructure governance'
       },
@@ -1365,11 +1372,15 @@ export function getOrdersProjectedForRole(role: UserRole | string, orders: Order
 
 // Legacy helper for onboarding request
 export function createPendingAccount(email: string, name: string, requestedRole: UserRole): { status: 'created' | 'already_exists'; user: UserAccount } {
+  const seedPassword = process.env.LYMBO_SEED_STAFF_PASSWORD?.trim();
+  if (!seedPassword) {
+    throw new Error('Missing required environment variable LYMBO_SEED_STAFF_PASSWORD when creating a pending account.');
+  }
   const result = createStaffApplication({
     fullName: name || email.split('@')[0],
     email,
     phone: '+254700000000',
-    passwordHash: bcrypt.hashSync('20lymboventures@26', 12),
+    passwordHash: bcrypt.hashSync(seedPassword, 12),
     position: requestedRole,
     consent: true
   });

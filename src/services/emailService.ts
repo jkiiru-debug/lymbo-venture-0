@@ -417,8 +417,8 @@ export async function dispatchEmailMessage(params: {
     }
   }
 
-  // Optional explicit local simulation toggle for offline/CI test runs only
-  if (process.env.EMAIL_SIMULATE_OUTBOX === 'true') {
+  // Optional explicit local simulation toggle for offline/CI test runs only (never allowed in production)
+  if (process.env.NODE_ENV !== 'production' && process.env.EMAIL_SIMULATE_OUTBOX === 'true') {
     return {
       ok: true,
       provider: 'local_outbox',
@@ -426,11 +426,18 @@ export async function dispatchEmailMessage(params: {
     };
   }
 
-  // Fail loudly & accurately when no live SMTP/Gmail App Password is set
+  // Fail loudly & accurately when no live SMTP/Gmail App Password or Resend key is set
+  const errorMessage =
+    `Live email sending is not configured for ${WEBSITE_SENDER_EMAIL}. Configure RESEND_API_KEY or SMTP_PASS/GMAIL_APP_PASSWORD.`;
+  console.error('[EMAIL_DISPATCH_UNCONFIGURED]', {
+    nodeEnv: process.env.NODE_ENV || 'development',
+    toEmail: params.toEmail,
+    subject: params.subject,
+    errorMessage,
+  });
   return {
     ok: false,
     provider: 'local_outbox',
-    errorMessage:
-      `Live email sending is not configured for ${WEBSITE_SENDER_EMAIL}. Save your 16-character Google App Password in Email Settings / .env.`,
+    errorMessage,
   };
 }

@@ -1,0 +1,11 @@
+dist
+node_modules
+data
+backups
+coverage
+.gmp_cache
+package-lock.json
+*.db
+*.db-wal
+*.db-shm
+*.py

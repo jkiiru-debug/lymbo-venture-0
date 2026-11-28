@@ -190,7 +190,7 @@ const MonthlyTooltip: React.FC<{
   label?: string;
 }> = ({ active, payload, label }) => {
   if (!active || !payload || payload.length === 0) return null;
-  const row = payload[0]?.payload as MonthlyTrendPoint | undefined;
+  const row = payload[0]?.payload as unknown as MonthlyTrendPoint | undefined;
   if (!row) return null;
 
   return (
@@ -230,7 +230,7 @@ const ZoneTooltip: React.FC<{
   payload?: TooltipPayloadEntry[];
 }> = ({ active, payload }) => {
   if (!active || !payload || payload.length === 0) return null;
-  const row = payload[0]?.payload as MombasaZoneStat | undefined;
+  const row = payload[0]?.payload as unknown as MombasaZoneStat | undefined;
   if (!row) return null;
 
   return (

@@ -7,7 +7,6 @@ import {
   DEPARTMENT_FOR_ROLE,
   LEGACY_DEFAULT_ADMIN_EMAILS,
   STAFF_PUBLIC_COLS,
-  SUPER_ADMIN_DEFAULT_PASSWORD,
   SUPER_ADMIN_EMAIL,
   SUPER_ADMIN_ONLY_PERMS,
   effectivePermissions,
@@ -25,7 +24,6 @@ import {
  */
 export const HARDCODED_SUPER_ADMIN = Object.freeze({
   email: SUPER_ADMIN_EMAIL,
-  password: SUPER_ADMIN_DEFAULT_PASSWORD,
   role: 'admin' as const,
   status: 'active' as const,
   department: DEPARTMENT_FOR_ROLE.admin,
@@ -54,11 +52,14 @@ export function verifySuperAdminLockState(): SuperAdminLockCheckResult {
     HARDCODED_SUPER_ADMIN.email
   );
 
+  const envAdminPassword = (process.env.LYMBO_ADMIN_PASSWORD || '').trim();
+  const hasValidHash = Boolean(superAdmin?.password_hash && superAdmin.password_hash.startsWith('scrypt$'));
   const passwordVerified = Boolean(
     superAdmin &&
       superAdmin.role === HARDCODED_SUPER_ADMIN.role &&
       superAdmin.status === HARDCODED_SUPER_ADMIN.status &&
-      verifyPassword(HARDCODED_SUPER_ADMIN.password, superAdmin.password_hash)
+      hasValidHash &&
+      (envAdminPassword ? verifyPassword(envAdminPassword, superAdmin.password_hash) : true)
   );
 
   const otherAdmins = queryAll<{ id: number; email: string }>(

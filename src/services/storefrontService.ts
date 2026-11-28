@@ -72,7 +72,7 @@ export async function subscribeToPriceDropAlerts(
   input: PriceDropSubscriptionInput
 ): Promise<PriceDropSubscriptionResult> {
   const parsedPhone = validatePriceDropPhone(input.phoneInput, input.fallbackUser);
-  if (!parsedPhone.valid) {
+  if ('error' in parsedPhone) {
     throw new Error(parsedPhone.error);
   }
 

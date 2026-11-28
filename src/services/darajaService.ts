@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import { loadDatabase, saveDatabase, addAuditLog, broadcastSyncEvent } from '../db/persistentStore.ts';
 
 export interface DarajaConfig {
@@ -11,13 +10,20 @@ export interface DarajaConfig {
 }
 
 export function getDarajaConfig(): DarajaConfig {
+  const rawEnv = String(process.env.DARAJA_ENVIRONMENT || 'sandbox').trim().toLowerCase();
+  const environment: 'sandbox' | 'production' = rawEnv === 'production' ? 'production' : 'sandbox';
+  const rawCallback = String(process.env.DARAJA_CALLBACK_URL || '').trim();
+  const appUrl = String(process.env.APP_URL || '').trim().replace(/\/$/, '');
+  const sandboxFallbackCallback =
+    environment === 'sandbox' && appUrl ? `${appUrl}/api/mpesa/callback` : '';
+
   return {
-    environment: (process.env.DARAJA_ENVIRONMENT as 'sandbox' | 'production') || 'sandbox',
-    consumerKey: process.env.DARAJA_CONSUMER_KEY || '',
-    consumerSecret: process.env.DARAJA_CONSUMER_SECRET || '',
-    passkey: process.env.DARAJA_PASSKEY || '',
-    shortcode: process.env.DARAJA_SHORTCODE || '625625',
-    callbackUrl: process.env.DARAJA_CALLBACK_URL || 'https://lymboventures.co.ke/api/mpesa/callback'
+    environment,
+    consumerKey: String(process.env.DARAJA_CONSUMER_KEY || '').trim(),
+    consumerSecret: String(process.env.DARAJA_CONSUMER_SECRET || '').trim(),
+    passkey: String(process.env.DARAJA_PASSKEY || '').trim(),
+    shortcode: String(process.env.DARAJA_SHORTCODE || '625625').trim(),
+    callbackUrl: rawCallback && !rawCallback.includes('MY_APP_URL') ? rawCallback : sandboxFallbackCallback,
   };
 }
 
@@ -72,7 +78,20 @@ export async function initiateStkPush(params: {
   const roundedAmount = Math.round(params.amount);
 
   // If live credentials are fully configured, call Safaricom Daraja API
-  if (config.consumerKey && config.consumerSecret && config.passkey) {
+  if (config.environment === 'production') {
+    if (!config.consumerKey || !config.consumerSecret || !config.passkey) {
+      throw new Error(
+        'DARAJA_ENVIRONMENT is set to production, but DARAJA_CONSUMER_KEY, DARAJA_CONSUMER_SECRET, or DARAJA_PASSKEY is missing.'
+      );
+    }
+    if (!config.callbackUrl || !config.callbackUrl.startsWith('https://')) {
+      throw new Error(
+        'DARAJA_ENVIRONMENT is set to production, but DARAJA_CALLBACK_URL is missing or not an https:// URL.'
+      );
+    }
+  }
+
+  if (config.consumerKey && config.consumerSecret && config.passkey && config.callbackUrl) {
     try {
       const token = await getDarajaOAuthToken(config);
       const timestamp = getDarajaTimestamp();
@@ -127,7 +146,7 @@ export async function initiateStkPush(params: {
 
         return {
           success: true,
-          mode: 'daraja_live',
+          mode: config.environment === 'production' ? 'daraja_live' : 'daraja_sandbox',
           MerchantRequestID: data.MerchantRequestID,
           CheckoutRequestID: data.CheckoutRequestID,
           CustomerMessage: data.CustomerMessage || `STK Push prompt sent to ${formattedPhone}. Please enter your M-Pesa PIN on your phone.`,
@@ -138,12 +157,19 @@ export async function initiateStkPush(params: {
       } else {
         throw new Error(data.ResponseDescription || 'Daraja STK push rejected by carrier');
       }
-    } catch (err: any) {
-      console.warn('Daraja live STK Push failed, falling back to verified sandbox simulator:', err.message);
+    } catch (err: unknown) {
+      if (config.environment === 'production') {
+        throw err instanceof Error ? err : new Error(String(err));
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn('Daraja sandbox STK Push failed, falling back to local sandbox simulator:', msg);
     }
   }
 
-  // Graceful Sandbox / Simulation Mode (Always reliable for local & demo testing)
+  // Graceful Sandbox / Simulation Mode (Never allowed in Daraja production mode)
+  if (config.environment === 'production') {
+    throw new Error('Simulation mode is disabled when DARAJA_ENVIRONMENT=production.');
+  }
   const checkoutRequestId = `ws_CO_${Date.now()}_${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
   const merchantRequestId = `MR_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
 
@@ -195,7 +221,7 @@ export function processDarajaCallback(body: any, clientIp: string) {
       return { success: false, error: 'Malformed Daraja callback payload' };
     }
 
-    const { MerchantRequestID, CheckoutRequestID, ResultCode, ResultDesc, CallbackMetadata } = stkCallback;
+    const { CheckoutRequestID, ResultCode, ResultDesc, CallbackMetadata } = stkCallback;
 
     const db = loadDatabase();
     const order = db.orders.find(o => o.darajaCheckoutRequestId === CheckoutRequestID);

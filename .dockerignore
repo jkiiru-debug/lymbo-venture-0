@@ -1,0 +1,15 @@
+node_modules
+dist
+data
+backups
+coverage
+.git
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+.gmp_cache
+__pycache__
+*.pyc
