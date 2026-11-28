@@ -18,8 +18,6 @@ import {
   verifyPassword,
 } from '../db/lymboSqlite.ts';
 
-dotenv.config();
-
 /**
  * Hardcoded, immutable Super-Admin security policy.
  * Role, full audit trail access, and elevated system privileges are strictly
@@ -104,6 +102,18 @@ export function verifySuperAdminLockState(): SuperAdminLockCheckResult {
     ? effectivePermissions({ id: superAdmin.id, role: superAdmin.role, email: superAdmin.email })
     : [];
 
+  const expectedTriggers = [
+    'trg_audit_logs_immutable_delete',
+    'trg_audit_logs_immutable_update',
+    'trg_perm_overrides_lock_super_admin',
+    'trg_perm_overrides_lock_super_admin_update',
+    'trg_role_perms_lock_super_admin',
+    'trg_role_perms_lock_super_admin_update',
+    'trg_staff_lock_super_admin_delete',
+    'trg_staff_lock_super_admin_insert',
+    'trg_staff_lock_super_admin_update',
+  ];
+
   const valid =
     Boolean(superAdmin) &&
     passwordVerified &&
@@ -111,7 +121,7 @@ export function verifySuperAdminLockState(): SuperAdminLockCheckResult {
     legacyAdminsRemaining.length === 0 &&
     nonAdminReservedPerms.length === 0 &&
     delegatedReservedOverrides.length === 0 &&
-    installedTriggers.length === 7 &&
+    expectedTriggers.every((trg) => installedTriggers.includes(trg)) &&
     Boolean(auditInit) &&
     perms.length === ALL_PERMISSIONS.length;
 
@@ -196,6 +206,7 @@ const isCliEntrypoint =
 
 if (isCliEntrypoint) {
   try {
+    dotenv.config({ quiet: true });
     const report = initializeSuperAdminDatabase({ enforceLockedCredentials: true });
     console.log(JSON.stringify(report, null, 2));
   } catch (err: any) {

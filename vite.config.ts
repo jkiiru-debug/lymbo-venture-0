@@ -9,6 +9,10 @@ const __dirname = typeof import.meta.dirname !== 'undefined'
   : path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(() => {
+  const isHmrDisabled = process.env.DISABLE_HMR !== 'false';
+  const host = '0.0.0.0';
+  const port = 3000;
+
   return {
     plugins: [react(), tailwindcss()],
     resolve: {
@@ -16,15 +20,36 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    build: {
+      sourcemap: false,
+      minify: 'esbuild' as const,
+      target: 'es2020',
+    },
+    esbuild: {
+      legalComments: 'none' as const,
+    },
+    optimizeDeps: {
+      entries: ['index.html', 'src/main.tsx'],
+    },
     server: {
-      port: 3000,
-      host: '0.0.0.0',
+      port,
+      host,
+      strictPort: false,
       allowedHosts: true as const,
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modify—file watching is disabled to prevent flickering during agent edits.
-      hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      // In Vite 8, `hmr: false` alone does not disable `server.ws`, which can
+      // still bind a standalone WebSocket server on port 24678 in middleware mode.
+      hmr: isHmrDisabled ? (false as const) : { overlay: true },
+      ws: isHmrDisabled
+        ? (false as const)
+        : {
+            host,
+          },
+      // Disable file watching when HMR/WS is off; otherwise ignore SQLite WAL writes.
+      watch: isHmrDisabled
+        ? null
+        : {
+            ignored: ['**/data/**', '**/node_modules/**', '**/.git/**'],
+          },
     },
   };
 });

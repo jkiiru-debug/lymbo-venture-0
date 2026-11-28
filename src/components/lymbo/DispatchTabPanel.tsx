@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { PackageCheck, RefreshCw, Truck, Boxes, X } from 'lucide-react';
+import { BellRing, Flame, Lock, PackageCheck, RefreshCw, ShieldCheck, Truck, Boxes, X } from 'lucide-react';
 import { apiFetch } from '../../utils/lymboApi';
 import { useRoleGuard } from '../RoleGuard';
 
@@ -17,9 +17,18 @@ export const DispatchTabPanel: React.FC = () => {
 
   // Stock movement form
   const [moveKind, setMoveKind] = useState<'purchase' | 'breakage' | 'adjustment'>('purchase');
+  const [moveSkuId, setMoveSkuId] = useState<string>('grade-a-retail-tray');
   const [moveQty, setMoveQty] = useState(50);
   const [moveCost, setMoveCost] = useState(420);
   const [moveNote, setMoveNote] = useState('');
+
+  // Flash Sale & Restock Push Broadcast form
+  const [pushType, setPushType] = useState<'flash_sale' | 'restock'>('flash_sale');
+  const [pushSkuId, setPushSkuId] = useState<string>('grade-a-retail-tray');
+  const [pushTitle, setPushTitle] = useState('Mombasa Morning Flash Sale: Grade A Trays');
+  const [pushBody, setPushBody] = useState('KES 30 OFF per tray on same-day orders placed before 2:00 PM.');
+  const [pushPromoCode, setPushPromoCode] = useState('FLASH30');
+  const [pushSending, setPushSending] = useState(false);
 
   // Delivery note form
   const [delivOrderId, setDelivOrderId] = useState('');
@@ -28,6 +37,10 @@ export const DispatchTabPanel: React.FC = () => {
   const [delivVehicle, setDelivVehicle] = useState('KTWD 903U');
   const [delivDriver, setDelivDriver] = useState('Hassan Omar');
   const [delivReceivedBy, setDelivReceivedBy] = useState('Store keeper');
+
+  // Inline M-Pesa transaction code verification (for WhatsApp-shared codes)
+  const [mpesaDrafts, setMpesaDrafts] = useState<Record<number, string>>({});
+  const [verifyingOrderId, setVerifyingOrderId] = useState<number | null>(null);
 
   const loadDispatch = useCallback(async () => {
     setLoading(true);
@@ -56,20 +69,55 @@ export const DispatchTabPanel: React.FC = () => {
   const handleRecordStock = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await apiFetch(`/api/stock/${moveKind}`, {
+      const res = await apiFetch<{ pushAlert?: { title?: string } | null }>(`/api/stock/${moveKind}`, {
         method: 'POST',
         body: JSON.stringify({
           product_id: 1,
+          sku_id: moveSkuId,
           quantity: moveQty,
           unit_cost: moveKind === 'purchase' ? moveCost : null,
           note: moveNote.trim() || `${moveKind} logged via dispatch desk`,
         }),
       });
-      setNotice({ type: 'ok', text: `Recorded ${moveKind} movement (${moveQty} trays).` });
+      setNotice({
+        type: 'ok',
+        text: res?.pushAlert
+          ? `Recorded ${moveKind} (${moveQty} trays) & pushed real-time Restock alert: "${res.pushAlert.title}".`
+          : `Recorded ${moveKind} movement (${moveQty} trays).`,
+      });
       setMoveNote('');
       await loadDispatch();
     } catch (err: any) {
       setNotice({ type: 'err', text: err?.message || 'Failed to log stock movement' });
+    }
+  };
+
+  const handleBroadcastPushAlert = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPushSending(true);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{ notification: { title: string; eventType: string } }>(
+        '/api/admin/push-alerts/broadcast',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            eventType: pushType,
+            productId: pushSkuId,
+            title: pushTitle.trim(),
+            body: pushBody.trim(),
+            promoCode: pushType === 'flash_sale' ? pushPromoCode.trim().toUpperCase() : null,
+          }),
+        }
+      );
+      setNotice({
+        type: 'ok',
+        text: `Live browser push broadcast sent (${res.notification.eventType}): "${res.notification.title}".`,
+      });
+    } catch (err: any) {
+      setNotice({ type: 'err', text: err?.message || 'Failed to send live push broadcast' });
+    } finally {
+      setPushSending(false);
     }
   };
 
@@ -82,6 +130,45 @@ export const DispatchTabPanel: React.FC = () => {
       await loadDispatch();
     } catch (err: any) {
       setNotice({ type: 'err', text: err?.message || 'Failed to update shipment' });
+    }
+  };
+
+  const handleVerifyDispatchMpesa = async (orderId: number) => {
+    const cleanCode = (mpesaDrafts[orderId] || '').trim().toUpperCase();
+    if (!cleanCode) {
+      setNotice({
+        type: 'err',
+        text: 'Enter the client M-Pesa transaction code (received via portal or WhatsApp) before unlocking dispatch.',
+      });
+      return;
+    }
+    setVerifyingOrderId(orderId);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        mpesa_transaction_code: string;
+        dispatch_cleared: boolean;
+      }>(`/api/orders/${orderId}/verify-mpesa`, {
+        method: 'POST',
+        body: JSON.stringify({
+          mpesa_code: cleanCode,
+          shared_via: 'whatsapp',
+          mark_paid: true,
+        }),
+      });
+      setNotice({
+        type: 'ok',
+        text: `Order #${orderId} M-Pesa code ${res.mpesa_transaction_code} verified. Dispatch & delivery notes are now unlocked!`,
+      });
+      await loadDispatch();
+    } catch (err: any) {
+      setNotice({
+        type: 'err',
+        text: err?.message || 'Unable to verify M-Pesa code for dispatch',
+      });
+    } finally {
+      setVerifyingOrderId(null);
     }
   };
 
@@ -163,6 +250,23 @@ export const DispatchTabPanel: React.FC = () => {
 
           {canCreate && (
             <form onSubmit={handleRecordStock} className="space-y-3 pt-2 border-t border-slate-100">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                  Target Egg Grade (triggers restock alerts on purchase)
+                </label>
+                <select
+                  value={moveSkuId}
+                  onChange={(e) => setMoveSkuId(e.target.value)}
+                  data-testid="stock-sku-select"
+                  className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="grade-a-retail-tray">Grade A Farm Egg Tray (30s)</option>
+                  <option value="jumbo-lpo-tray">Extra-Large Hotel &amp; School Tray (30s)</option>
+                  <option value="kienyeji-free-range">Kienyeji Free-Range Egg Tray (30s)</option>
+                  <option value="bulk-12-tray-crate">12-Tray Cushioned Fleet Pack (360s)</option>
+                  <option value="all-eggs">All Egg Grades (Cold-Room Batch)</option>
+                </select>
+              </div>
               <div className="grid grid-cols-3 gap-2">
                 <select
                   value={moveKind}
@@ -201,6 +305,7 @@ export const DispatchTabPanel: React.FC = () => {
                 />
                 <button
                   type="submit"
+                  data-testid="stock-log-submit"
                   className="px-3.5 py-2 bg-[#145A32] hover:bg-[#0E4424] text-white text-xs font-semibold rounded-lg whitespace-nowrap shrink-0"
                 >
                   Log Stock
@@ -211,10 +316,15 @@ export const DispatchTabPanel: React.FC = () => {
         </div>
 
         <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-          <h3 className="font-semibold text-sm text-slate-900 flex items-center gap-2">
-            <PackageCheck className="w-4 h-4 text-[#145A32]" />
-            <span>Issue Signed Delivery Note</span>
-          </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-semibold text-sm text-slate-900 flex items-center gap-2">
+              <PackageCheck className="w-4 h-4 text-[#145A32]" />
+              <span>Issue Signed Delivery Note</span>
+            </h3>
+            <span className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
+              Requires client M-Pesa code before release
+            </span>
+          </div>
           {canCreate ? (
             <form onSubmit={handleCreateDeliveryNote} className="grid sm:grid-cols-3 gap-3 text-xs">
               <input
@@ -278,6 +388,94 @@ export const DispatchTabPanel: React.FC = () => {
         </div>
       </div>
 
+      {/* Live Browser Push Alert Broadcaster (Flash Sales & Manual Restock Alerts) */}
+      {canCreate && (
+        <div
+          data-testid="admin-push-broadcast-card"
+          className="bg-white border border-slate-200 rounded-xl p-5 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-semibold text-sm text-slate-900 flex items-center gap-2">
+              <BellRing className="w-4 h-4 text-[#145A32]" />
+              <span>Real-Time Flash Sale &amp; Restock Push Broadcaster</span>
+            </h3>
+            <span className="text-[11px] text-slate-500">
+              Instantly pushes live alerts to subscribed Mombasa storefront browsers
+            </span>
+          </div>
+
+          <form onSubmit={handleBroadcastPushAlert} className="grid sm:grid-cols-12 gap-3 text-xs">
+            <select
+              value={pushType}
+              onChange={(e) => setPushType(e.target.value as 'flash_sale' | 'restock')}
+              data-testid="push-broadcast-type"
+              className="sm:col-span-2 px-3 py-2 border border-slate-300 rounded-lg bg-white font-semibold"
+            >
+              <option value="flash_sale">Flash Sale</option>
+              <option value="restock">Restock Alert</option>
+            </select>
+
+            <select
+              value={pushSkuId}
+              onChange={(e) => setPushSkuId(e.target.value)}
+              data-testid="push-broadcast-sku"
+              className="sm:col-span-3 px-3 py-2 border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="grade-a-retail-tray">Grade A Retail (30s)</option>
+              <option value="jumbo-lpo-tray">Extra-Large LPO (30s)</option>
+              <option value="kienyeji-free-range">Kienyeji Free-Range (30s)</option>
+              <option value="bulk-12-tray-crate">12-Tray Fleet Crate (360s)</option>
+              <option value="all-eggs">All Egg Grades</option>
+            </select>
+
+            <input
+              type="text"
+              required
+              value={pushTitle}
+              onChange={(e) => setPushTitle(e.target.value)}
+              placeholder="Push Notification Headline"
+              data-testid="push-broadcast-title"
+              className="sm:col-span-4 px-3 py-2 border border-slate-300 rounded-lg"
+            />
+
+            {pushType === 'flash_sale' ? (
+              <input
+                type="text"
+                value={pushPromoCode}
+                onChange={(e) => setPushPromoCode(e.target.value.toUpperCase())}
+                placeholder="Promo Code"
+                data-testid="push-broadcast-promo"
+                className="sm:col-span-3 px-3 py-2 border border-slate-300 rounded-lg font-mono uppercase"
+              />
+            ) : (
+              <div className="sm:col-span-3 px-3 py-2 border border-slate-200 bg-slate-50 rounded-lg text-slate-500">
+                Includes live cold-room stock
+              </div>
+            )}
+
+            <input
+              type="text"
+              required
+              value={pushBody}
+              onChange={(e) => setPushBody(e.target.value)}
+              placeholder="Push notification message shown to subscribed Mombasa customers..."
+              data-testid="push-broadcast-body"
+              className="sm:col-span-9 px-3 py-2 border border-slate-300 rounded-lg"
+            />
+
+            <button
+              type="submit"
+              disabled={pushSending}
+              data-testid="push-broadcast-submit"
+              className="sm:col-span-3 px-4 py-2 bg-[#145A32] hover:bg-[#0E4424] disabled:opacity-60 text-white font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Flame className="w-3.5 h-3.5 text-[#F5B700]" />
+              <span>{pushSending ? 'Broadcasting...' : 'Send Live Push Alert'}</span>
+            </button>
+          </form>
+        </div>
+      )}
+
       {/* Shipments Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-100 flex items-center gap-2 font-semibold text-sm text-slate-900">
@@ -289,41 +487,118 @@ export const DispatchTabPanel: React.FC = () => {
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase">
                 <th className="py-2.5 px-3">Tracking #</th>
-                <th className="py-2.5 px-3">Order ID</th>
+                <th className="py-2.5 px-3">Order Ref</th>
                 <th className="py-2.5 px-3">Destination</th>
+                <th className="py-2.5 px-3">Bill (Eggs + Transport) &amp; M-Pesa Clearance</th>
                 <th className="py-2.5 px-3">Vehicle / Driver</th>
                 <th className="py-2.5 px-3">ETA</th>
                 <th className="py-2.5 px-3">Status</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {shipments.map((s) => (
-                <tr key={s.id}>
-                  <td className="py-2.5 px-3 font-mono font-bold text-slate-900">{s.tracking_number}</td>
-                  <td className="py-2.5 px-3 font-mono">#{s.order_id || '—'}</td>
-                  <td className="py-2.5 px-3">{s.destination}</td>
-                  <td className="py-2.5 px-3 text-slate-600">
-                    {s.vehicle_reg || 'TBD'} {s.driver ? `· ${s.driver}` : ''}
-                  </td>
-                  <td className="py-2.5 px-3 text-slate-500">{s.eta || '—'}</td>
-                  <td className="py-2.5 px-3">
-                    {canEdit ? (
-                      <select
-                        value={s.status}
-                        onChange={(e) => handleShipmentStatus(s.id, e.target.value)}
-                        className="px-2 py-1 border border-slate-300 rounded text-xs bg-white"
-                      >
-                        <option value="Pending Dispatch">Pending Dispatch</option>
-                        <option value="In Transit">In Transit</option>
-                        <option value="Out for Delivery">Out for Delivery</option>
-                        <option value="Delivered">Delivered</option>
-                      </select>
-                    ) : (
-                      <span>{s.status}</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
+              {shipments.map((s) => {
+                const cleared = Boolean(s.dispatch_cleared);
+                const draftVal = mpesaDrafts[s.order_id] ?? s.mpesa_transaction_code ?? '';
+                return (
+                  <tr key={s.id} className={!cleared ? 'bg-amber-50/30' : ''}>
+                    <td className="py-2.5 px-3 font-mono font-bold text-slate-900">{s.tracking_number}</td>
+                    <td className="py-2.5 px-3 font-mono">
+                      <div className="font-semibold text-slate-900">{s.order_number || `#${s.order_id || '—'}`}</div>
+                      {s.customer_name && <div className="text-[11px] text-slate-500">{s.customer_name}</div>}
+                    </td>
+                    <td className="py-2.5 px-3">{s.destination}</td>
+                    <td className="py-2.5 px-3 space-y-1.5">
+                      <div className="font-mono text-[11px] text-slate-800">
+                        Total <strong>KES {Number(s.total_bill || 0).toLocaleString()}</strong>{' '}
+                        <span className="text-slate-500">
+                          (Eggs {Number(s.eggs_subtotal || 0).toLocaleString()} + Trans{' '}
+                          {Number(s.transport_fee || 0).toLocaleString()})
+                        </span>
+                      </div>
+                      {cleared ? (
+                        <div
+                          data-testid={`dispatch-cleared-${s.order_id}`}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-[#145A32] font-mono text-[11px] font-bold"
+                        >
+                          <ShieldCheck className="w-3 h-3 shrink-0" />
+                          <span>
+                            Cleared: {s.mpesa_transaction_code || 'Paid'}{' '}
+                            {s.mpesa_code_shared_via ? `(${s.mpesa_code_shared_via})` : ''}
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          <div
+                            data-testid={`dispatch-locked-${s.order_id}`}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[11px] font-semibold"
+                          >
+                            <Lock className="w-3 h-3 shrink-0" />
+                            <span>Locked — Awaiting M-Pesa Code</span>
+                          </div>
+                          {canEdit && s.order_id && s.order_status !== 'pending' && s.order_status !== 'draft' && (
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                data-testid={`dispatch-mpesa-input-${s.order_id}`}
+                                value={draftVal}
+                                onChange={(e) =>
+                                  setMpesaDrafts((prev) => ({
+                                    ...prev,
+                                    [s.order_id]: e.target.value.toUpperCase(),
+                                  }))
+                                }
+                                placeholder="WhatsApp M-Pesa code"
+                                className="w-36 px-2 py-1 border border-slate-300 rounded font-mono text-[11px] uppercase bg-white"
+                              />
+                              <button
+                                type="button"
+                                data-testid={`dispatch-mpesa-verify-${s.order_id}`}
+                                disabled={verifyingOrderId === s.order_id}
+                                onClick={() => void handleVerifyDispatchMpesa(Number(s.order_id))}
+                                className="px-2 py-1 bg-[#145A32] hover:bg-[#0E4424] disabled:opacity-50 text-white rounded text-[11px] font-semibold whitespace-nowrap"
+                              >
+                                {verifyingOrderId === s.order_id ? 'Saving...' : 'Verify Code'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 text-slate-600">
+                      {s.vehicle_reg || 'TBD'} {s.driver ? `· ${s.driver}` : ''}
+                    </td>
+                    <td className="py-2.5 px-3 text-slate-500">{s.eta || '—'}</td>
+                    <td className="py-2.5 px-3">
+                      {canEdit ? (
+                        <select
+                          value={s.status}
+                          aria-label={`Shipment status for ${s.tracking_number}`}
+                          title={
+                            !cleared
+                              ? 'Dispatch blocked until client shares M-Pesa transaction code'
+                              : undefined
+                          }
+                          onChange={(e) => handleShipmentStatus(s.id, e.target.value)}
+                          className="px-2 py-1 border border-slate-300 rounded text-xs bg-white"
+                        >
+                          <option value="Pending Dispatch">Pending Dispatch</option>
+                          <option value="In Transit" disabled={!cleared}>
+                            In Transit {!cleared ? '(Code Required)' : ''}
+                          </option>
+                          <option value="Out for Delivery" disabled={!cleared}>
+                            Out for Delivery {!cleared ? '(Code Required)' : ''}
+                          </option>
+                          <option value="Delivered" disabled={!cleared}>
+                            Delivered {!cleared ? '(Code Required)' : ''}
+                          </option>
+                        </select>
+                      ) : (
+                        <span>{s.status}</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

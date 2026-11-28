@@ -12,12 +12,14 @@ import {
 } from 'lucide-react';
 import { apiFetch, setStoredToken } from '../../utils/lymboApi';
 import { useRoleGuard } from '../RoleGuard';
+import type { StaffUser } from '../RoleGuard';
 
 export interface StaffAuthModalProps {
   isOpen: boolean;
   initialMode?: 'login' | 'register';
   onClose: () => void;
-  onAuthenticated: () => void;
+  onAuthenticated: (user: StaffUser | null) => void;
+  onUnapprovedLogin?: (info: { email: string; status: string }) => void;
 }
 
 const POSITION_OPTIONS = [
@@ -33,6 +35,7 @@ export const StaffAuthModal: React.FC<StaffAuthModalProps> = ({
   initialMode = 'login',
   onClose,
   onAuthenticated,
+  onUnapprovedLogin,
 }) => {
   const { refetchUser } = useRoleGuard();
   const [mode, setMode] = useState<'login' | 'register'>(initialMode);
@@ -83,13 +86,17 @@ export const StaffAuthModal: React.FC<StaffAuthModalProps> = ({
       if (res?.token) {
         setStoredToken(res.token);
       }
-      await refetchUser();
+      const verifiedUser = await refetchUser();
       window.dispatchEvent(new CustomEvent('lymbo:session-updated'));
-      onAuthenticated();
+      onAuthenticated(verifiedUser || (res?.user as StaffUser) || null);
     } catch (err: any) {
       setLoginError(err?.message || 'Sign in failed');
       if (err?.status === 403 && err?.data?.status) {
-        setLoginBlockedStatus(err.data.status);
+        const blockedStatus = String(err.data.status);
+        setLoginBlockedStatus(blockedStatus);
+        if (onUnapprovedLogin && ['pending_approval', 'pending_verification', 'rejected', 'suspended'].includes(blockedStatus)) {
+          onUnapprovedLogin({ email: loginEmail.trim(), status: blockedStatus });
+        }
       }
     } finally {
       setLoginLoading(false);

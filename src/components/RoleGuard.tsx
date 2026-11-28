@@ -97,10 +97,13 @@ const RoleGuardContext = createContext<RoleGuardContextType>({
 
 export const TAB_PERMISSION_MATRIX: Record<string, string> = {
   orders: 'orders:read',
+  analytics: 'canViewReports',
+  'daily-summary': 'canViewReports',
   dispatch: 'dispatch:read',
   accounts: 'accounts:read',
   support: 'support:read',
   staff: 'staff:read',
+  'email-audit': 'orders:read',
   audit: 'audit:read',
   backups: 'backup:manage',
   outbox: 'settings:manage',
@@ -119,6 +122,7 @@ export const RoleGuardProvider: React.FC<{ children: ReactNode }> = ({ children 
       const headers: Record<string, string> = {
         Accept: 'application/json',
         'Cache-Control': 'no-cache',
+        'X-Requested-With': 'XMLHttpRequest',
       };
       const token = getStoredToken();
       if (token) {
@@ -166,10 +170,12 @@ export const RoleGuardProvider: React.FC<{ children: ReactNode }> = ({ children 
   const logout = useCallback(async () => {
     try {
       const token = getStoredToken();
+      const logoutHeaders: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
+      if (token) logoutHeaders.Authorization = `Bearer ${token}`;
       await fetch('/api/auth/logout', {
         method: 'POST',
         credentials: 'include',
-        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        headers: logoutHeaders,
       });
     } catch {
       // ignore network failures during logout

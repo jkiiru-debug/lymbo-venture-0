@@ -1,23 +1,20 @@
-export const TOKEN_STORAGE_KEY = 'lymbo_staff_bearer_token';
+let inMemoryStaffToken: string | null = null;
+let inMemoryCustomerToken: string | null = null;
 
 export function getStoredToken(): string | null {
-  try {
-    return sessionStorage.getItem(TOKEN_STORAGE_KEY);
-  } catch {
-    return null;
-  }
+  return inMemoryStaffToken;
 }
 
 export function setStoredToken(token: string | null): void {
-  try {
-    if (token) {
-      sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
-    } else {
-      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage unavailability
-  }
+  inMemoryStaffToken = token || null;
+}
+
+export function getStoredCustomerToken(): string | null {
+  return inMemoryCustomerToken;
+}
+
+export function setStoredCustomerToken(token: string | null): void {
+  inMemoryCustomerToken = token || null;
 }
 
 export async function apiFetch<T = any>(
@@ -25,13 +22,18 @@ export async function apiFetch<T = any>(
   options: RequestInit = {}
 ): Promise<T> {
   const token = getStoredToken();
+  const customerToken = getStoredCustomerToken();
   const headers = new Headers(options.headers || {});
   if (!headers.has('Accept')) headers.set('Accept', 'application/json');
+  if (!headers.has('X-Requested-With')) headers.set('X-Requested-With', 'XMLHttpRequest');
   if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
+  }
+  if (customerToken && !headers.has('x-customer-token')) {
+    headers.set('x-customer-token', customerToken);
   }
 
   const res = await fetch(url, {
