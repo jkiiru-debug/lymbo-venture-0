@@ -1,95 +1,35 @@
-# Lymbo Ventures — Egg Distribution & Operations Platform
+# Kinetix Engineering Studio
 
-Production web platform and operations backend for **Lymbo Ventures General Supplies** (Mombasa, Kenya), supporting customer egg tray ordering, Mombasa delivery-zone cost calculation, M-Pesa Daraja payment verification, stock ledger tracking, dispatch routing, immutable audit trails, automated daily PDF summary emails, automated SQLite snapshot backups, and an Admin/Staff governance portal.
+A full-stack engineering workspace for **Mechanical**, **Structural**, and **Product Design** combining parametric 3D CAD, 2D sketching, deterministic engineering calculations, FEA simulation, DFM checks, BIM/IFC coordination, and traceable AI assistance.
 
-## Architecture Overview
+## Key Capabilities
 
-```
-├── server.ts                         # Thin Express HTTP entrypoint, security headers, Vite dev mount
-├── src/
-│   ├── App.tsx                       # Root storefront & authenticated portal router
-│   ├── config/                       # Super-Admin lock & database initialization
-│   ├── routes/                       # Modular Express API routers:
-│   │   ├── routeContext.ts           # Auth/RBAC guards, cookie options, SESSION_SECRET, SSE helpers
-│   │   ├── healthRoutes.ts           # /healthz, /api/health, /api/health/ready
-│   │   ├── publicRoutes.ts           # /api/public/* & /api/customer/* storefront & tracker routes
-│   │   ├── authRoutes.ts             # Staff registration, verification, login/logout & /api/admin/config
-│   │   ├── staffRoutes.ts            # Staff approvals, RBAC overrides, status & password management
-│   │   ├── emailRoutes.ts            # Outbox, daily summary dispatch, SMTP verification & settings
-│   │   ├── adminContentRoutes.ts     # Testimonials, seasonal offers, live pricing & push broadcasts
-│   │   ├── crudRoutes.ts             # Enriched shipments clearance & generic resource CRUD
-│   │   ├── ordersRoutes.ts           # Order lifecycle, Paybill email approval, deliveries & stock
-│   │   ├── paymentsRoutes.ts         # Payments ledger & Safaricom Daraja /api/mpesa/callback webhook
-│   │   ├── analyticsAndReportRoutes.ts # Analytics, CSV exports & daily summary PDF generator
-│   │   └── auditAndBackupRoutes.ts   # Immutable audit logs, manual/scheduled backups & /api/cron/backup
-│   ├── services/                     # Daraja M-Pesa, Twilio SMS, SMTP/Resend email, daily PDF report
-│   ├── validation/                   # Zod request payload schemas & middleware
-│   ├── utils/                        # Structured JSON logger, error tracker, CSV formula-injection guard
-│   ├── db/                           # SQLite engine (node:sqlite), migrations
-│   └── components/lymbo/             # StorefrontView (+ storefront/*), AdminPortal (+ governance/*)
-├── scripts/                          # Super-admin migration & verification scripts
-├── tests/                            # Vitest API, DB, launch-readiness & security test suites
-├── QA_CHECKLIST.md                   # Pre-launch end-to-end & failure-mode manual QA checklist
-└── SECURITY_INCIDENT.md              # Post-audit credential rotation & git history purge runbook
-```
+- **Guided 6-Stage Workflow & Discipline Presets**: Step smoothly from *Setup & Specs* → *Sketch & Parameters* → *Calculations & Checks* → *Simulation & Alternatives* → *Manufacturing & Standards* → *Export & Revision* with 9 starter templates across Mechanical, Structural, and Product Design.
+- **Interactive 3D CAD Viewport & 2D Sketch Studio**: Orbit/pan/zoom Three.js viewport with `RoomEnvironment` PBR materials, Section Cut Planes (X/Y/Z), Exploded Assembly View, Interference Highlights, Stress Heatmap mode, and Design-History Timeline Playback.
+- **Deterministic Engineering Kernel**: Closed-form stress, deflection, buckling, torsion, Lewis gear bending, snap-fit strain, interference clearance, 21-node beam/modal simulation, bounded mass optimizer, and DFM rules—kept strictly separate from AI text generation.
+- **CAD & BIM Exports**: Generate and download `.step` (ISO-10303-21), `.iges`, binary `.glb` (glTF 2.0), `.ifc` (IFC4), and `.json` specification bundles.
+- **Traceable Provenance**: Every output displays its source (`Deterministic Calc`, `CAD / Interference`, `Simulation`, `Standards / Material Table`, `Uploaded Document`, `Web Research`, or `AI Suggestion`) alongside plain-language takeaways and *"What this means"* explanations.
 
-## Prerequisites
+## Local Development
 
-- **Node.js** `>= 22.0.0` (uses built-in `node:sqlite` and native TypeScript execution)
-- **npm** `>= 10.0.0`
-
-## Quick Start (Fresh Clone)
-
-1. **Install dependencies**:
+1. Copy `.env.example` to `.env` (leave `ADMIN_INITIAL_PASSWORD` blank to use the inline first-run admin setup form, and optionally add `GEMINI_API_KEY` for server-side AI Assistant & Web Research grounding).
+2. Install dependencies:
    ```bash
-   npm ci
+   npm install
    ```
-
-2. **Configure environment variables**:
-   ```bash
-   cp .env.example .env
-   ```
-   Set strong values in `.env` for `LYMBO_ADMIN_PASSWORD`, `SESSION_SECRET`, and (for live email/payments) `SMTP_PASS`/`GMAIL_APP_PASSWORD` or `RESEND_API_KEY`, plus Safaricom `DARAJA_*` credentials. Keep `DARAJA_ENVIRONMENT="sandbox"` until staging QA in `QA_CHECKLIST.md` passes.
-
-3. **Initialize or verify the database**:
-   ```bash
-   npm run init:admin
-   ```
-
-4. **Start the development server** (runs Vite + Express API on port `3000`):
+3. Start the full-stack dev server on port 3000:
    ```bash
    npm run dev
    ```
-
-5. **Verify health endpoints**:
-   - `GET http://localhost:3000/healthz`
-   - `GET http://localhost:3000/api/health`
-   - `GET http://localhost:3000/api/health/ready`
-
-## Available Scripts
-
-| Script | Purpose |
-| --- | --- |
-| `npm run dev` | Start Express API + Vite frontend dev server on port 3000 |
-| `npm run build` | Build production frontend assets into `dist/` |
-| `npm start` | Start production Express server (`node server.ts`) |
-| `npm test` | Run all Vitest integration, launch-readiness, security, validation & DB suites |
-| `npm run typecheck` | Run TypeScript compiler type checking (`tsc --noEmit`) |
-| `npm run lint` | Run `tsc --noEmit` and ESLint across `src/`, `server.ts`, and `tests/` |
-| `npm run format:check` | Check code formatting with Prettier |
-| `npm run init:admin` | Verify or initialize locked Super-Admin SQLite state |
-
-## Automated Backups & Daily Executive Summary
-
-- **Automated SQLite Snapshots**: On server boot and every hour, `startAutomatedBackupScheduler()` checks the `backups` table and creates a SHA-256 checksummed JSON snapshot under `LYMBO_BACKUP_DIR` (`./data/backups`) whenever no backup exists within the last 24 hours. External schedulers can also call `POST /api/cron/backup` with `Authorization: Bearer <CRON_SECRET>`.
-- **Daily Executive Summary PDF**: Dispatched daily via Gmail SMTP/Resend (`startDailySummaryScheduler()`).
+4. Run automated verification:
+   ```bash
+   npm run lint
+   npm test
+   npm run build
+   ```
 
 ## Docker Deployment
 
 ```bash
-cp .env.example .env
-# Edit .env with production credentials
-docker compose up --build -d
+docker compose up --build
 ```
-
-SQLite data (`data/*.db*`) and backups (`data/backups/`) persist across container restarts in the `lymbo_data` named volume and are excluded from version control via `.gitignore`.

@@ -1,6 +1,6 @@
 {
-  "name": "Lymbo Ventures - Fresh Eggs & General Supplies",
-  "description": "Mombasa farm-fresh egg ordering storefront and role-guarded enterprise operations portal with SQLite persistence, LPO & delivery note tracking, M-Pesa reconciliation, and audit logging.",
+  "name": "Kinetix Engineering Studio",
+  "description": "User-friendly full-stack engineering workspace for Mechanical, Structural, and Product Design combining parametric 3D CAD, deterministic calculations, FEA simulation, DFM checks, and traceable AI assistance.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

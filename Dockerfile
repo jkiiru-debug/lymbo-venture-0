@@ -20,9 +20,8 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=builder /app/dist ./dist
 COPY server.ts tsconfig.json ./
 COPY src ./src
-COPY scripts ./scripts
 
-RUN mkdir -p /app/data /app/data/backups && chown -R node:node /app/data
+RUN mkdir -p /app/data && chown -R node:node /app/data
 USER node
 
 EXPOSE 3000

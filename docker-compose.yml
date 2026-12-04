@@ -10,10 +10,10 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
-      LYMBO_DB: /app/data/lymbo_production.db
-      LYMBO_BACKUP_DIR: /app/data/backups
+      DATABASE_DRIVER: ${DATABASE_DRIVER:-sqlite}
+      SQLITE_DB_PATH: /app/data/kinetix_studio.db
     volumes:
-      - lymbo_data:/app/data
+      - kinetix_data:/app/data
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
@@ -23,4 +23,4 @@ services:
       start_period: 15s
 
 volumes:
-  lymbo_data:
+  kinetix_data:

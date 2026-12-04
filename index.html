@@ -4,21 +4,36 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 
-  <title>Lymbo Ventures | Farm-Fresh Eggs &amp; Enterprise Portal — Mombasa</title>
-  <meta name="description" content="Order farm-fresh Grade A eggs across Mombasa (Nyali, Bamburi, Tudor, Kisauni, Mtwapa, Likoni). Wholesale LPO institutional supply, dispatch tracking, and staff operations portal." />
-  <meta name="author" content="Lymbo Ventures General Supplies" />
+  <title>Kinetix Engineering Studio | Parametric CAD, Deterministic Calculations &amp; FEA</title>
+  <meta name="description" content="User-friendly engineering workspace for Mechanical, Structural, and Product Design combining parametric 3D CAD, deterministic calculations, FEA simulation, DFM checks, and traceable AI assistance." />
 
   <meta property="og:type" content="website" />
-  <meta property="og:title" content="Lymbo Ventures | Farm-Fresh Eggs &amp; General Supplies" />
-  <meta property="og:description" content="Mombasa's trusted supplier of fresh egg trays for households, schools, hotels, and restaurants." />
+  <meta property="og:title" content="Kinetix Engineering Studio | Parametric CAD, Deterministic Calculations &amp; FEA" />
+  <meta property="og:description" content="Approachable full-stack engineering workspace for Mechanical, Structural, and Product Design with verified math, 3D CAD viewport, and full provenance." />
 
-  <link rel="icon" type="image/svg+xml" href="/src/assets/images/lymbo_logo.svg" />
+  <meta name="theme-color" content="#0F172A" />
+
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('kinetix-theme');
+        var d = t === 'dark' || (t === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        if (d) {
+          document.documentElement.classList.add('dark');
+          document.documentElement.style.colorScheme = 'dark';
+        } else {
+          document.documentElement.classList.remove('dark');
+          document.documentElement.style.colorScheme = 'light';
+        }
+      } catch (e) {}
+    })();
+  </script>
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
 </head>
-<body class="bg-[#FAFAF6] text-[#171C19] antialiased selection:bg-[#145A32] selection:text-white">
+<body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased selection:bg-blue-600 selection:text-white">
   <div id="root"></div>
   <script type="module" src="/src/main.tsx"></script>
 </body>
